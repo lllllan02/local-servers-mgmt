@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""lsv Web 控制台的端到端测试：真起一个服务器，用 urllib 打它。"""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "lib"))
+
+
+def free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+class DashboardTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix="lsv-dash-"))
+        (cls.tmp / "www").mkdir()
+        (cls.tmp / "www" / "index.html").write_text("hello\n")
+        cls.port = free_port()
+        cls.svc_port = free_port()
+
+        env = dict(os.environ)
+        env["LSV_ROOT"] = str(cls.tmp)
+        env["LSV_UNIT_DIR"] = str(cls.tmp / "units")
+        env["NO_COLOR"] = "1"
+        cls.env = env
+
+        # 用 CLI 登记一个服务，顺便验证两条路径共用同一个注册表
+        subprocess.run(
+            [sys.executable, "-I", str(REPO / "lib" / "lsv.py"), "add", "demo",
+             "--dir", str(cls.tmp / "www"),
+             "--cmd", f"python3 -I -u -m http.server {cls.svc_port} --bind 127.0.0.1",
+             "--port", str(cls.svc_port), "--desc", "测试服务"],
+            env=env, check=True, capture_output=True,
+        )
+
+        cls.proc = subprocess.Popen(
+            [sys.executable, "-I", str(REPO / "lib" / "dashboard.py"),
+             "--port", str(cls.port), "--quiet"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(cls.base + "/api/services", timeout=0.5).read()
+                break
+            except Exception:
+                time.sleep(0.05)
+        else:
+            cls.tearDownClass()
+            raise RuntimeError("dashboard 没起来：" + cls.proc.stderr.read().decode())
+
+        html = urllib.request.urlopen(cls.base + "/").read().decode()
+        import re
+        cls.token = re.search(r'name="lsv-token" content="([^"]+)"', html).group(1)
+
+    @classmethod
+    def tearDownClass(cls):
+        subprocess.run(
+            [sys.executable, "-I", str(REPO / "lib" / "lsv.py"), "stop", "demo"],
+            env=cls.env, capture_output=True,
+        )
+        cls.proc.terminate()
+        try:
+            cls.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.proc.kill()
+        subprocess.run(["rm", "-rf", str(cls.tmp)])
+
+    # ------------------------------------------------------------ 工具
+    def get(self, path, headers=None):
+        req = urllib.request.Request(self.base + path, headers=headers or {})
+        return urllib.request.urlopen(req)
+
+    def post(self, path, token=None, headers=None):
+        h = {"Content-Length": "0"}
+        if token is not None:
+            h["X-LSV-Token"] = token
+        h.update(headers or {})
+        req = urllib.request.Request(self.base + path, data=b"", method="POST", headers=h)
+        return urllib.request.urlopen(req)
+
+    def state_of(self, name="demo") -> str:
+        data = json.loads(self.get("/api/services").read())
+        return next(s["state"] for s in data["services"] if s["name"] == name)
+
+    # ------------------------------------------------------------ 页面
+    def test_index_serves_html_with_token(self):
+        r = self.get("/")
+        body = r.read().decode()
+        self.assertEqual(r.headers["Content-Type"], "text/html; charset=utf-8")
+        self.assertIn("本地服务", body)
+        self.assertIn(self.token, body)
+        self.assertNotIn("__TOKEN__", body)
+
+    def test_index_has_no_referrer_and_nosniff(self):
+        r = self.get("/")
+        self.assertEqual(r.headers["Referrer-Policy"], "no-referrer")
+        self.assertEqual(r.headers["X-Content-Type-Options"], "nosniff")
+
+    def test_no_cors_headers(self):
+        r = self.get("/api/services")
+        self.assertIsNone(r.headers.get("Access-Control-Allow-Origin"))
+
+    # ------------------------------------------------------------ 列表
+    def test_services_json_shape(self):
+        data = json.loads(self.get("/api/services").read())
+        self.assertEqual(data["errors"], [])
+        demo = next(s for s in data["services"] if s["name"] == "demo")
+        self.assertEqual(demo["port"], self.svc_port)
+        self.assertEqual(demo["description"], "测试服务")
+        self.assertIn(demo["state"], {"running", "stopped"})
+        self.assertEqual(demo["kind"], "proc")
+
+    def test_unknown_path_404(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.get("/nope")
+        self.assertEqual(ctx.exception.code, 404)
+        self.assertIn("error", json.loads(ctx.exception.read()))
+
+    # ------------------------------------------------------------ 校验
+    def test_post_without_token_rejected(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post("/api/demo/start")
+        self.assertEqual(ctx.exception.code, 403)
+
+    def test_post_with_wrong_token_rejected(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post("/api/demo/start", token="nope")
+        self.assertEqual(ctx.exception.code, 403)
+
+    def test_dns_rebinding_host_rejected(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.get("/api/services", headers={"Host": "evil.example.com"})
+        self.assertEqual(ctx.exception.code, 403)
+
+    def test_logs_require_token(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.get("/api/demo/logs")
+        self.assertEqual(ctx.exception.code, 403)
+
+    def test_bad_n_param(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.get("/api/demo/logs?n=abc", headers={"X-LSV-Token": self.token})
+        self.assertEqual(ctx.exception.code, 400)
+
+    # ------------------------------------------------------------ 动作
+    def test_start_stop_cycle(self):
+        self.assertIn(self.state_of(), {"stopped", "running"})
+
+        r = self.post("/api/demo/start", token=self.token)
+        body = json.loads(r.read())
+        self.assertTrue(body["ok"])
+        self.assertIn("started", body["message"])
+        self.assertTrue(self._wait_state("running"))
+
+        # 重复启动应当被拒绝，且错误信息可读
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post("/api/demo/start", token=self.token)
+        self.assertEqual(ctx.exception.code, 400)
+        self.assertIn("已在运行", json.loads(ctx.exception.read())["error"])
+
+        r = self.post("/api/demo/stop", token=self.token)
+        self.assertIn("stopped", json.loads(r.read())["message"])
+        self.assertTrue(self._wait_state("stopped"))
+
+    def test_logs_after_start(self):
+        self.post("/api/demo/start", token=self.token)
+        self.assertTrue(self._wait_state("running"))
+        r = self.get("/api/demo/logs?n=50", headers={"X-LSV-Token": self.token})
+        text = r.read().decode()
+        self.assertIn("start:", text)
+        self.post("/api/demo/stop", token=self.token)
+
+    def test_logs_missing_service_404(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.get("/api/nosuch/logs", headers={"X-LSV-Token": self.token})
+        self.assertEqual(ctx.exception.code, 404)
+
+    def test_unknown_action_404(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post("/api/demo/explode", token=self.token)
+        self.assertEqual(ctx.exception.code, 404)
+
+    def test_unknown_service_400(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post("/api/nosuch/start", token=self.token)
+        self.assertEqual(ctx.exception.code, 400)
+        self.assertIn("没有登记", json.loads(ctx.exception.read())["error"])
+
+    def test_restart(self):
+        self.post("/api/demo/start", token=self.token)
+        self.assertTrue(self._wait_state("running"))
+        r = self.post("/api/demo/restart", token=self.token)
+        self.assertTrue(json.loads(r.read())["ok"])
+        self.assertTrue(self._wait_state("running"))
+        self.post("/api/demo/stop", token=self.token)
+        self.assertTrue(self._wait_state("stopped"))
+
+    # ------------------------------------------------------------ 扫描 / 登记
+    def test_discover_requires_token(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.get("/api/discover")
+        self.assertEqual(ctx.exception.code, 403)
+
+    def test_discover_live_returns_candidates(self):
+        data = json.loads(
+            self.get("/api/discover", headers={"X-LSV-Token": self.token}).read()
+        )
+        self.assertIn("candidates", data)
+        self.assertIn("where", data)
+        self.assertIsInstance(data["candidates"], list)
+
+    def test_discover_dir_finds_project(self):
+        proj = self.tmp / "scanme"
+        proj.mkdir(exist_ok=True)
+        (proj / "package.json").write_text(json.dumps({
+            "name": "scan-target", "scripts": {"dev": "vite"},
+            "dependencies": {"vite": "^5"},
+        }))
+        data = json.loads(self.get(
+            "/api/discover?dir=" + urllib.parse.quote(str(proj)),
+            headers={"X-LSV-Token": self.token},
+        ).read())
+        names = [c["name"] for c in data["candidates"]]
+        self.assertIn("scan-target", names)
+        cand = next(c for c in data["candidates"] if c["name"] == "scan-target")
+        self.assertEqual(cand["port"], 5173)
+
+    def test_discover_missing_dir_404(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.get("/api/discover?dir=/nope/nope",
+                     headers={"X-LSV-Token": self.token})
+        self.assertEqual(ctx.exception.code, 404)
+
+    def test_adopt_requires_token(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post_json("/api/adopt", {"names": ["x"]})
+        self.assertEqual(ctx.exception.code, 403)
+
+    def test_adopt_unknown_name_400(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post_json("/api/adopt", {"names": ["ghost"]}, token=self.token)
+        self.assertEqual(ctx.exception.code, 400)
+
+    def test_adopt_registers_selected_candidate(self):
+        proj = self.tmp / "adoptme"
+        proj.mkdir(exist_ok=True)
+        (proj / "package.json").write_text(json.dumps({
+            "name": "adopt-target", "scripts": {"dev": "vite"},
+            "dependencies": {"vite": "^5"},
+        }))
+        self.get("/api/discover?dir=" + urllib.parse.quote(str(proj)),
+                 headers={"X-LSV-Token": self.token}).read()
+
+        r = self.post_json("/api/adopt", {"names": ["adopt-target"]},
+                           token=self.token)
+        body = json.loads(r.read())
+        self.assertTrue(body["ok"])
+        self.assertIn("登记", body["message"])
+
+        toml = Path(self.env["LSV_ROOT"]) / "services" / "adopt-target.toml"
+        self.assertTrue(toml.exists())
+        self.assertIn("port = 5173", toml.read_text())
+
+        names = [s["name"] for s in
+                 json.loads(self.get("/api/services").read())["services"]]
+        self.assertIn("adopt-target", names)
+
+    def test_discover_marks_already_registered(self):
+        """已登记的项目应带 registered_as，前端据此置灰。"""
+        proj = self.tmp / "regscan"
+        proj.mkdir(exist_ok=True)
+        (proj / "package.json").write_text(json.dumps({
+            "name": "regscan-app", "scripts": {"start": "node x.js"},
+        }))
+        q = "?dir=" + urllib.parse.quote(str(proj))
+
+        first = json.loads(self.get("/api/discover" + q,
+                                    headers={"X-LSV-Token": self.token}).read())
+        cand = next(c for c in first["candidates"] if c["name"] == "regscan-app")
+        self.assertIsNone(cand["registered_as"])
+
+        self.post_json("/api/adopt", {"names": ["regscan-app"]},
+                       token=self.token).read()
+
+        second = json.loads(self.get("/api/discover" + q,
+                                     headers={"X-LSV-Token": self.token}).read())
+        cand2 = next(c for c in second["candidates"] if c["name"] == "regscan-app")
+        self.assertEqual(cand2["registered_as"], "regscan-app")
+
+    # ------------------------------------------------------------ 辅助
+    def post_json(self, path, payload, token=None):
+        data = json.dumps(payload).encode()
+        h = {"Content-Type": "application/json",
+             "Content-Length": str(len(data))}
+        if token is not None:
+            h["X-LSV-Token"] = token
+        req = urllib.request.Request(self.base + path, data=data,
+                                     method="POST", headers=h)
+        return urllib.request.urlopen(req)
+
+    def _wait_state(self, want: str, timeout: float = 12.0) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.state_of() == want:
+                return True
+            time.sleep(0.2)
+        return False
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

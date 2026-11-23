@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# lsv — 本地服务管理入口。真正的逻辑在 lib/lsv.py。
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec python3 -I "$here/../lib/lsv.py" "$@"

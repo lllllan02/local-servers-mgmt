@@ -1,0 +1,113 @@
+# local-servers
+
+本机所有长期后台服务的登记册。每个服务一个 `services/*.toml`，`bin/lsv` 负责
+启停、状态、日志和开机自启。过几周或换台机器，不用再回忆"那服务当初怎么跑的"。
+
+## 日常操作
+
+```bash
+make up           # 启动所有已登记服务
+make down         # 停止所有
+make status       # 看状态表
+make ui           # 打开 Web 控制台 http://127.0.0.1:8099
+make logs S=hik-log
+make doctor       # 体检：残留进程、开机自启、未登记端口
+```
+
+Makefile 只是快捷方式，等价命令都在 `bin/lsv`。
+
+## 重启电脑之后
+
+```bash
+make boot         # 生成 systemd 单元并设为开机自启（一次性）
+```
+
+`make boot` 会提醒还需要执行一次：
+
+```bash
+sudo loginctl enable-linger $USER
+```
+
+做完这两步，开机后服务自己起来，不用再管。WSL 额外要求发行版本身被拉起
+（Windows 侧计划任务跑一次 `wsl.exe -d <发行版> true`），否则里面没有 systemd 在跑。
+
+## 加一个新服务
+
+页面上点右上角 **「扫描新服务」**，留空扫正在运行的进程，填目录扫目录，
+勾选后点「登记选中」。不用开终端。
+
+命令行等价：
+
+```bash
+./bin/lsv discover --dir ~/work --write    # 扫目录并登记
+./bin/lsv discover --write                 # 扫正在跑的
+```
+
+目录里没有可识别的工程文件（package.json / compose / Procfile / manage.py）时：
+
+```bash
+./bin/lsv add my-api --dir ~/work/my-api --cmd "npm run serve" \
+  --port 8080 --url http://127.0.0.1:8080 --autostart
+```
+
+## 服务长这样
+
+```toml
+name = "my-api"
+description = "我的 API 服务"
+kind = "proc"                 # proc | docker | compose
+dir = "/home/you/work/my-api"
+cmd = "npm run serve"         # 经 bash -lc 执行
+port = 8080
+url = "http://127.0.0.1:8080" # 有这行，网页上端口才可点
+autostart = true
+notes = "数据在哪、账号在哪、踩过的坑"
+```
+
+docker 用 `container`（和可选的 `run`，容器被删时用来重建）；
+compose 用 `file` + `service`。
+
+## 端口分配
+
+所有服务用同一个端口池，按表格顺序取，避开 1024-9999 的常见端口和 Linux
+临时端口段（32768+）。池的定义在 `config.toml`：
+
+```toml
+[ports]
+pool = "20000-20099"
+```
+
+```bash
+make ports            # 看分配表
+./bin/lsv ports --all # 列出整个池
+./bin/lsv ports --assign my-api   # 把下一个空闲端口分给它
+```
+
+登记新服务时用 `--port auto`，命令里写 `{port}` 占位，启动时自动替换：
+
+```bash
+./bin/lsv add my-api --dir ~/work/my-api \
+  --cmd "python3 -u -m http.server {port} --bind 127.0.0.1" \
+  --port auto --start
+```
+
+换端口不用改命令，改 TOML 里的 `port` 再 `lsv restart` 即可。
+
+## 状态含义
+
+`running` / `stopped` / `dead`（pid 文件残留）/ `conflict`（端口被别的服务占着）/
+`missing`（容器或 compose 文件不存在）。
+
+## 注意
+
+- **`services/*.toml` 是本地数据，不进版本库。** 里面是本机项目路径和启动命令，
+  只存在这台机器上；换机器要重新登记。日志、pid 同理。
+- 日志在 `logs/<name>.log`；Python 服务启动命令要带 `-u`，否则日志是空的。
+- 只有用 `lsv start` 起的进程才记录启动参数；在别处手动起的只能靠端口认出来。
+- 删 `services/*.toml` 只是取消登记，不会停掉正在跑的服务。
+
+## 测试
+
+```bash
+make test     # CLI + 检测器 + Web 三套
+```

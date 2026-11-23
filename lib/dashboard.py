@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""lsv 的本地 Web 控制台：只监听回环地址，只读写本机注册表。
+
+安全边界：
+  * 默认只绑 127.0.0.1（--host 才能改）
+  * 每个动作请求必须带页面里内嵌的一次性 token 头，跨站请求拿不到
+  * 校验 Host 头，挡住 DNS rebinding
+  * 不发任何 CORS 头，浏览器预检直接失败
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import secrets
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import lsv  # noqa: E402
+
+ACTIONS = {"start", "stop", "restart"}
+TOKEN = secrets.token_urlsafe(24)
+
+
+def services_payload() -> dict:
+    services, errors = lsv.load_services()
+    ports = lsv.port_map()
+    out = []
+    for name in sorted(services):
+        svc = services[name]
+        st = lsv.service_status(svc, ports, services)
+        out.append({
+            "name": name,
+            "description": svc.get("description", ""),
+            "kind": svc["kind"],
+            "port": svc.get("port"),
+            "url": svc.get("url"),
+            "dir": svc.get("dir") or svc.get("container"),
+            "state": st["state"],
+            "via": st.get("via"),
+            "pid": st.get("pid"),
+            "detail": st.get("detail"),
+            "uptime_text": lsv.human_dur(st["uptime"]) if st.get("uptime") else None,
+            "autostart": svc.get("autostart", False),
+            "notes": svc.get("notes", ""),
+            "systemd": lsv.uses_systemd(name),
+        })
+    return {"services": out, "errors": errors, "generated": time.time()}
+
+
+def run_action(name: str, action: str) -> dict:
+    services, _ = lsv.load_services()
+    svc = lsv.get_service(services, name)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        if action == "start":
+            lsv.start_service(svc, services)
+        elif action == "stop":
+            lsv.stop_service(svc, services=services)
+        elif action == "restart":
+            lsv.stop_service(svc, quiet=True, services=services)
+            time.sleep(0.4)
+            lsv.start_service(svc, services)
+        else:  # pragma: no cover - 路由层已过滤
+            raise lsv.LsvError(f"未知动作 {action}")
+    message = lsv.ANSI_RE.sub("", buf.getvalue()).strip() or "done"
+    return {"ok": True, "message": message}
+
+
+def log_text(name: str, lines: int) -> str:
+    path = lsv.LOGS_DIR / f"{name}.log"
+    if not path.exists():
+        services, _ = lsv.load_services()
+        if name in services and lsv.uses_systemd(name):
+            import subprocess
+            r = subprocess.run(
+                ["journalctl", "--user", "-u", lsv.unit_name(name),
+                 "-n", str(lines), "--no-pager"],
+                capture_output=True, text=True,
+            )
+            return r.stdout or r.stderr
+        raise FileNotFoundError(
+            f"{name} 还没有日志文件（可能从没启动过）"
+        )
+    data = path.read_text(errors="replace").splitlines()
+    return "\n".join(data[-lines:])
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "lsv"
+    protocol_version = "HTTP/1.1"
+
+    # ------------------------------------------------------------ 响应工具
+    def _send(self, status: int, body: bytes, ctype: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def json(self, status: int, obj) -> None:
+        self._send(status, json.dumps(obj, ensure_ascii=False).encode(), "application/json")
+
+    def text(self, status: int, body: str, ctype="text/plain; charset=utf-8") -> None:
+        self._send(status, body.encode(), ctype)
+
+    def error(self, status: int, msg: str) -> None:
+        self.json(status, {"error": msg})
+
+    def log_message(self, fmt, *args) -> None:
+        if not self.server.quiet:
+            sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+
+    # ------------------------------------------------------------ 校验
+    def _host_ok(self) -> bool:
+        allowed = self.server.allowed_hosts
+        return self.headers.get("Host", "") in allowed
+
+    def _token_ok(self) -> bool:
+        return secrets.compare_digest(self.headers.get("X-LSV-Token", ""), TOKEN)
+
+    def _guard(self, need_token: bool) -> bool:
+        if not self._host_ok():
+            self.error(403, "Host 不被允许")
+            return False
+        if need_token and not self._token_ok():
+            self.error(403, "缺少或错误的 X-LSV-Token")
+            return False
+        return True
+
+    # ------------------------------------------------------------ 路由
+    def _discover(self, url) -> None:
+        import discover as disc
+
+        q = parse_qs(url.query)
+        target = (q.get("dir") or [""])[0].strip()
+        try:
+            depth = max(1, min(8, int((q.get("depth") or ["3"])[0])))
+        except ValueError:
+            return self.error(400, "depth 必须是整数")
+
+        if target:
+            root = Path(target).expanduser()
+            if not root.is_dir():
+                return self.error(404, f"目录不存在：{root}")
+            cands = disc.scan_dir(root, depth)
+            where = str(root)
+        else:
+            services, _ = lsv.load_services()
+            cands = disc.scan_live(
+                lsv.port_map(),
+                {s.get("port") for s in services.values() if s.get("port")},
+                set(services),
+                lsv.ignore_ports(),
+            )
+            cands += disc.scan_containers(
+                {s.get("container") for s in services.values() if s.get("container")}
+            )
+            where = "正在运行的服务"
+
+        services, _ = lsv.load_services()
+        for c in cands:
+            c["registered_as"] = lsv.registered_owner(c, services)
+
+        # 只把名字交给前端，登记时按名字回查这份结果，
+        # 免得客户端能自己编造 cmd 塞进注册表。
+        self.server.last_candidates = {c["name"]: c for c in cands}
+        return self.json(200, {"candidates": cands, "where": where})
+
+    def _adopt(self) -> None:
+        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            payload = json.loads(self.rfile.read(length) or b"{}")
+        except json.JSONDecodeError:
+            return self.error(400, "请求体必须是 JSON")
+        names = payload.get("names") or []
+        if not isinstance(names, list) or not names:
+            return self.error(400, "names 不能为空")
+
+        pool = getattr(self.server, "last_candidates", {})
+        cands = []
+        for n in names:
+            if n not in pool:
+                return self.error(400, f"候选已过期或不认识：{n}，请重新扫描")
+            cands.append(pool[n])
+
+        services, _ = lsv.load_services()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            lsv.adopt(cands, services, include_low=True)
+        msg = lsv.ANSI_RE.sub("", buf.getvalue()).strip()
+        return self.json(200, {"ok": True, "message": msg})
+
+    def do_GET(self) -> None:  # noqa: N802 - http.server 的约定
+        if not self._guard(need_token=False):
+            return
+        url = urlparse(self.path)
+        parts = [p for p in url.path.split("/") if p]
+
+        if not parts:
+            page = (HERE / "dashboard.html").read_text()
+            return self.text(200, page.replace("__TOKEN__", TOKEN), "text/html; charset=utf-8")
+
+        if parts == ["api", "services"]:
+            return self.json(200, services_payload())
+
+        if parts == ["api", "discover"]:
+            if not self._guard(need_token=True):
+                return
+            return self._discover(url)
+
+        if len(parts) == 3 and parts[0] == "api" and parts[2] == "logs":
+            if not self._guard(need_token=True):
+                return
+            name = parts[1]
+            try:
+                n = max(1, min(5000, int(parse_qs(url.query).get("n", ["200"])[0])))
+            except ValueError:
+                return self.error(400, "n 必须是整数")
+            try:
+                return self.text(200, log_text(name, n))
+            except FileNotFoundError as e:
+                return self.error(404, str(e))
+
+        return self.error(404, "not found")
+
+    def do_POST(self) -> None:  # noqa: N802
+        if not self._guard(need_token=True):
+            return
+        parts = [p for p in urlparse(self.path).path.split("/") if p]
+        if parts == ["api", "adopt"]:
+            try:
+                return self._adopt()
+            except lsv.LsvError as e:
+                return self.error(400, str(e))
+            except Exception as e:  # noqa: BLE001
+                return self.error(500, f"{type(e).__name__}: {e}")
+        if len(parts) != 3 or parts[0] != "api" or parts[2] not in ACTIONS:
+            return self.error(404, "not found")
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)  # 不读会破坏 keep-alive
+        try:
+            return self.json(200, run_action(parts[1], parts[2]))
+        except lsv.LsvError as e:
+            return self.error(400, str(e))
+        except Exception as e:  # noqa: BLE001 - 别让一个请求打挂线程
+            return self.error(500, f"{type(e).__name__}: {e}")
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        self.do_GET()
+
+
+def serve(host: str, port: int, quiet: bool = False) -> None:
+    httpd = ThreadingHTTPServer((host, port), Handler)
+    httpd.daemon_threads = True
+    httpd.quiet = quiet
+    httpd.allowed_hosts = {
+        f"127.0.0.1:{port}", f"localhost:{port}",
+        f"[::1]:{port}", f"{host}:{port}",
+    }
+    shown = "127.0.0.1" if host in ("0.0.0.0", "") else host
+    print(f"lsv 控制台： http://{shown}:{port}  （Ctrl-C 退出）", flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nbye", flush=True)
+    finally:
+        httpd.server_close()
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description="lsv 本地 Web 控制台")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8099)
+    p.add_argument("--quiet", action="store_true")
+    args = p.parse_args(argv)
+    serve(args.host, args.port, args.quiet)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

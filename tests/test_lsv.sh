@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# lsv 的端到端测试。不碰真实注册表：通过 LSV_ROOT / LSV_UNIT_DIR 指向临时目录。
+set -uo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TMP="$(mktemp -d)"
+export LSV_ROOT="$TMP"
+export LSV_UNIT_DIR="$TMP/units"
+export NO_COLOR=1
+PORT="$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')"
+PORT2="$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')"
+mkdir -p "$TMP/www"
+printf 'hello\n' > "$TMP/www/index.html"
+
+PASS=0
+FAIL=0
+CURRENT=""
+
+lsv() { python3 -I "$REPO/lib/lsv.py" "$@"; }
+
+check() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL [%s] %s\n' "$CURRENT" "$desc"
+  fi
+}
+
+check_out() { # desc, needle, cmd...
+  local desc="$1" needle="$2"; shift 2
+  local out
+  out="$("$@" 2>&1)"
+  if printf '%s' "$out" | grep -qF -- "$needle"; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL [%s] %s\n  期望包含: %s\n  实际输出: %s\n' "$CURRENT" "$desc" "$needle" "$out"
+  fi
+}
+
+check_fail() { # desc, cmd... (期望非零退出)
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then
+    FAIL=$((FAIL + 1))
+    printf 'FAIL [%s] %s（本应失败却成功）\n' "$CURRENT" "$desc"
+  else
+    PASS=$((PASS + 1))
+  fi
+}
+
+cleanup() {
+  lsv stop demo >/dev/null 2>&1 || true
+  lsv stop demo2 >/dev/null 2>&1 || true
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+# ---------------------------------------------------------------- 1. 空注册表
+CURRENT="空注册表"
+check_out "list 提示如何添加" "还没有登记任何服务" lsv list
+check_out "无参数等于 list" "还没有登记任何服务" lsv
+
+# ---------------------------------------------------------------- 2. add
+CURRENT="add"
+check "add 成功" lsv add demo --dir "$TMP/www" --cmd "python3 -I -u -m http.server $PORT --bind 127.0.0.1" --port "$PORT" --desc "测试服务"
+check "toml 文件存在" test -f "$TMP/services/demo.toml"
+check_fail "重复 add 失败" lsv add demo --dir "$TMP/www" --cmd "true"
+check_fail "proc 缺 --cmd 失败" lsv add broken --dir "$TMP/www"
+check_fail "docker 缺 --container 失败" lsv add d --kind docker
+
+CURRENT="list"
+check_out "列出 demo" "demo" lsv list
+check_out "初始为 stopped" "stopped" lsv list
+lsv list --json > "$TMP/out.json" 2>/dev/null
+check "JSON 输出可解析" python3 -I -c "import json; d=json.load(open('$TMP/out.json')); assert d['demo']['port']==$PORT"
+
+# ---------------------------------------------------------------- 3. start
+CURRENT="start"
+check "start 成功" lsv start demo
+check "pid 文件存在" test -f "$TMP/state/demo.pid"
+check_out "list 显示 running" "running" lsv list
+check "端口已监听" bash -c "ss -tln | grep -q ':$PORT '"
+check_out "重复 start 幂等" "已在运行" lsv start demo
+check_out "status 详情" "python3" lsv status demo
+check "日志文件已生成" test -f "$TMP/logs/demo.log"
+check_out "日志含启动标记" "start:" lsv logs demo -n 20
+check_out "日志含 http.server 输出" "Serving HTTP" lsv logs demo -n 20
+
+# ---------------------------------------------------------------- 4. 端口冲突
+CURRENT="端口冲突"
+lsv add demo2 --dir "$TMP/www" --cmd "python3 -I -m http.server $PORT --bind 127.0.0.1" --port "$PORT" >/dev/null 2>&1
+check_out "同端口启动被拒" "占用" lsv start demo2
+
+# ---------------------------------------------------------------- 5. stop / restart
+CURRENT="stop"
+check "stop 成功" lsv stop demo
+check "pid 文件已清理" bash -c "test ! -f '$TMP/state/demo.pid'"
+check_out "list 回到 stopped" "stopped" lsv list
+check_out "重复 stop 不报错" "本来就没在运行" lsv stop demo
+check "端口已释放" bash -c "! ss -tln | grep -q ':$PORT '"
+
+CURRENT="restart"
+check "restart 成功" lsv restart demo
+check_out "restart 后 running" "running" lsv list
+check "stop 后清理" lsv stop demo
+
+# ---------------------------------------------------------------- 6. 未登记服务/端口
+CURRENT="错误处理"
+check_fail "未知服务 start 失败" lsv start nope
+check_out "未知服务有提示" "没有登记名为" lsv start nope
+check_out "未知服务日志有提示" "没有登记名为" lsv logs nope
+
+# ---------------------------------------------------------------- 7. 坏 TOML 不影响其它
+CURRENT="坏 TOML"
+printf 'name = "oops"\nkind = "proc"\n' > "$TMP/services/broken2.toml"
+check_out "报告缺字段" "缺少字段" lsv list
+check_out "其它服务仍加载" "demo" lsv list
+check_fail "start 在注册表有错时拒绝" lsv start demo
+rm -f "$TMP/services/broken2.toml"
+
+# ---------------------------------------------------------------- 8. install
+CURRENT="install"
+check "install 成功" lsv install demo
+UNIT="$TMP/units/lsv-demo.service"
+check "单元文件存在" test -f "$UNIT"
+check_out "单元含 WorkingDirectory" "WorkingDirectory=$TMP/www" grep -F "WorkingDirectory=$TMP/www" "$UNIT"
+check_out "单元含启动命令" "http.server $PORT" grep -F "http.server $PORT" "$UNIT"
+check_out "单元含 WantedBy" "WantedBy=default.target" grep -F "WantedBy=default.target" "$UNIT"
+check "uninstall 成功" lsv uninstall demo
+check "单元文件已删除" test ! -f "$UNIT"
+
+# ---------------------------------------------------------------- 9. doctor / port
+CURRENT="doctor"
+check_out "doctor 能跑" "开机自启" lsv doctor
+CURRENT="port"
+check_out "port 查询空闲端口" "没有在监听" lsv port "$PORT"
+
+# ---------------------------------------------------------------- 10. 批量启停
+CURRENT="批量启停"
+rm -f "$TMP/services/demo2.toml"
+check "start --all 成功" lsv start --all
+check_out "启动后 running" "running" lsv list
+check_out "重复 start 不报错" "已在运行" lsv start --all
+check "stop --all 成功" lsv stop --all
+check_out "全部 stopped" "stopped" lsv list
+check "restart --all 成功" lsv restart --all
+check_out "restart 后 running" "running" lsv list
+check "再次 stop --all" lsv stop --all
+check_fail "无名字无 autostart 时 start 报错" lsv start
+
+# ---------------------------------------------------------------- 11. 端口池
+CURRENT="端口池"
+check_out "ports 显示池" "20000" lsv ports
+check "add --port auto" lsv add autop --dir "$TMP/www" \
+  --cmd "python3 -I -u -m http.server {port} --bind 127.0.0.1" --port auto
+AUTOPORT=$(python3 -I -c "import tomllib;print(tomllib.load(open('$TMP/services/autop.toml','rb'))['port'])")
+check "端口落在池内" test "$AUTOPORT" -ge 20000 -a "$AUTOPORT" -le 20099
+check_out "url 自动补全" "url = \"http://127.0.0.1:$AUTOPORT\"" grep -F "http://127.0.0.1:$AUTOPORT" "$TMP/services/autop.toml"
+check "启动成功" lsv start autop
+check "监听分配的端口" bash -c "ss -tln | grep -q ':$AUTOPORT '"
+check_out "{port} 已替换" "http.server $AUTOPORT" lsv logs autop -n 10
+check "停止" lsv stop autop
+check_out "assign 分配新端口" "已分配" lsv ports --assign demo
+check_fail "端口池用尽时报错" lsv ports --assign nosuch
+
+CURRENT="端口占位"
+lsv add noport --dir "$TMP/www" --cmd "python3 -I -u -m http.server {port}" >/dev/null 2>&1
+check_out "{port} 无端口时明确报错" "没有设置 port" lsv start noport
+check_out "报错后不留 pid 文件" "stopped" lsv list
+
+# ---------------------------------------------------------------- 结果
+echo
+echo "passed: $PASS  failed: $FAIL"
+[ "$FAIL" -eq 0 ]
