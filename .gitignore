@@ -2,6 +2,9 @@
 # 不随仓库提交。`lsv` 启动时会自己重建这个目录。
 services/
 
+# 常用网站链接：只存在本机，模板见 sites.example.toml
+sites.toml
+
 # 运行产物
 logs/*
 !logs/.gitkeep

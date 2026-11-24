@@ -54,6 +54,34 @@ def services_payload() -> dict:
     return {"services": out, "errors": errors, "generated": time.time()}
 
 
+def sites_payload() -> dict:
+    """读 sites.toml 的 [[site]] 列表。每次请求现读，改文件不用重启控制台。"""
+    import tomllib
+
+    path = lsv.ROOT / "sites.toml"
+    if not path.exists():
+        return {"sites": [], "errors": []}
+    try:
+        with path.open("rb") as f:
+            data = tomllib.load(f)
+    except (tomllib.TOMLDecodeError, OSError) as e:
+        return {"sites": [], "errors": [f"sites.toml: {e}"]}
+
+    sites, errors = [], []
+    for i, s in enumerate(data.get("site") or [], 1):
+        name = s.get("name") if isinstance(s, dict) else None
+        url = s.get("url") if isinstance(s, dict) else None
+        if not isinstance(name, str) or not isinstance(url, str) or not name or not url:
+            errors.append(f"sites.toml 第 {i} 个 [[site]] 缺 name 或 url")
+            continue
+        # 只放行 http(s)，免得 javascript: 之类的链接混进页面
+        if urlparse(url).scheme not in ("http", "https"):
+            errors.append(f"sites.toml: {name} 的 url 不是 http(s)：{url}")
+            continue
+        sites.append({"name": name, "url": url})
+    return {"sites": sites, "errors": errors}
+
+
 def run_action(name: str, action: str) -> dict:
     services, _ = lsv.load_services()
     svc = lsv.get_service(services, name)
@@ -213,6 +241,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if parts == ["api", "services"]:
             return self.json(200, services_payload())
+
+        if parts == ["api", "sites"]:
+            return self.json(200, sites_payload())
 
         if parts == ["api", "discover"]:
             if not self._guard(need_token=True):

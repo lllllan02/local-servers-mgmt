@@ -51,6 +51,12 @@ class DashboardTest(unittest.TestCase):
             env=env, check=True, capture_output=True,
         )
 
+        (cls.tmp / "sites.toml").write_text(
+            '[[site]]\nname = "内网 Wiki"\nurl = "https://wiki.example.com"\n'
+            '[[site]]\nname = "坏链接"\nurl = "javascript:alert(1)"\n'
+            '[[site]]\nurl = "https://noname.example.com"\n'
+        )
+
         cls.proc = subprocess.Popen(
             [sys.executable, "-I", str(REPO / "lib" / "dashboard.py"),
              "--port", str(cls.port), "--quiet"],
@@ -128,6 +134,17 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(demo["description"], "测试服务")
         self.assertIn(demo["state"], {"running", "stopped"})
         self.assertEqual(demo["kind"], "proc")
+
+    # ------------------------------------------------------------ 常用网站
+    def test_sites_lists_valid_links(self):
+        data = json.loads(self.get("/api/sites").read())
+        self.assertEqual(data["sites"], [{"name": "内网 Wiki", "url": "https://wiki.example.com"}])
+
+    def test_sites_rejects_non_http_and_incomplete(self):
+        data = json.loads(self.get("/api/sites").read())
+        self.assertEqual(len(data["errors"]), 2)
+        self.assertTrue(any("javascript" in e for e in data["errors"]))
+        self.assertTrue(any("缺 name" in e for e in data["errors"]))
 
     def test_unknown_path_404(self):
         with self.assertRaises(urllib.error.HTTPError) as ctx:

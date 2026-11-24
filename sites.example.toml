@@ -1,0 +1,6 @@
+# 工作台「常用网站」区的链接。复制为 sites.toml 后填写（sites.toml 不入库）。
+# 按顺序显示，点击在新标签页打开。只支持 http(s)。不要在 url 里带 token、密码等凭据。
+
+[[site]]
+name = "示例"
+url = "https://example.com"

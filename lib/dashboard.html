@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>本地服务</title>
+<title>工作台</title>
 <meta name="lsv-token" content="__TOKEN__">
 <style>
   :root {
@@ -151,6 +151,18 @@
   .cand.registered .cev { color: var(--amber); }
   .disc-foot { display: flex; align-items: center; gap: 10px; padding: 12px 16px; }
   .disc-foot .spacer { flex: 1; }
+  /* ---- 分区与常用网站 ---- */
+  h2.section {
+    font-size: 11px; font-weight: 600; letter-spacing: .06em; color: var(--muted);
+    margin: 22px 0 10px; padding: 0 2px;
+  }
+  main > h2.section:first-of-type { margin-top: 4px; }
+  .sites { display: flex; flex-wrap: wrap; gap: 8px; }
+  .sites a {
+    border: 1px solid var(--line); border-radius: 6px; padding: 5px 12px;
+    background: var(--card); font-size: 13px;
+  }
+  .sites a:hover { border-color: var(--muted); background: var(--hover); }
   #toast div {
     background: var(--card); border: 1px solid var(--line); border-radius: 8px;
     padding: 9px 14px; font-size: 13px; max-width: 460px;
@@ -161,7 +173,7 @@
 </head>
 <body>
 <header class="top">
-  <h1>本地服务</h1>
+  <h1>工作台</h1>
   <span class="summary" id="summary">加载中…</span>
   <span class="spacer"></span>
   <button class="ghost" id="scanBtn">扫描新服务</button>
@@ -169,6 +181,10 @@
 </header>
 <main>
   <div class="notice" id="notice"></div>
+  <div class="notice" id="siteNotice"></div>
+  <h2 class="section" id="sitesHead" hidden>常用网站</h2>
+  <nav class="sites" id="sites"></nav>
+  <h2 class="section">本地服务</h2>
   <table id="tbl" hidden>
     <thead>
       <tr>
@@ -285,6 +301,21 @@ async function load() {
   $('#rows').innerHTML = list.map(row).join('');
 }
 
+async function loadSites() {
+  let data;
+  try {
+    data = await call('/api/sites');
+  } catch (e) {
+    $('#siteNotice').textContent = '读取常用网站失败：' + e.message;
+    return;
+  }
+  $('#siteNotice').textContent = data.errors.join('\n');
+  $('#sitesHead').hidden = data.sites.length === 0;
+  $('#sites').innerHTML = data.sites.map((s) =>
+    `<a href="${esc(s.url)}" target="_blank" rel="noreferrer" title="${esc(s.url)}">${esc(s.name)}</a>`
+  ).join('');
+}
+
 async function act(name, action, btn) {
   btn.disabled = true;
   try {
@@ -334,7 +365,7 @@ $('#rows').addEventListener('click', (ev) => {
   if (btn.dataset.act) return void act(btn.dataset.name, btn.dataset.act, btn);
 });
 
-$('#refresh').addEventListener('click', load);
+$('#refresh').addEventListener('click', () => { load(); loadSites(); });
 
 // ------------------------------------------------------------------ 扫描
 let scanPool = [];
@@ -434,6 +465,7 @@ document.addEventListener('keydown', (ev) => {
 });
 
 load();
+loadSites();
 setInterval(() => { if (!document.hidden && !currentLog) load(); }, 4000);
 </script>
 </body>
