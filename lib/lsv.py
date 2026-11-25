@@ -106,7 +106,8 @@ REQUIRED = {
 def render_toml(fields: dict) -> str:
     """把服务字段写成 TOML。顺序固定，方便 diff。"""
     order = ["name", "description", "kind", "dir", "cmd", "container",
-             "file", "service", "run", "port", "url", "autostart", "notes"]
+             "file", "service", "run", "port", "url", "autostart",
+             "archived", "notes"]
     keys = [k for k in order if k in fields]
     keys += [k for k in fields if k not in order]
 
@@ -156,6 +157,7 @@ def load_services():
             continue
         data.setdefault("description", "")
         data.setdefault("autostart", False)
+        data.setdefault("archived", False)
         data["name"] = name
         data["kind"] = kind
         data["_path"] = str(path)
@@ -590,13 +592,16 @@ def tail_text(path: Path, n: int) -> str:
 
 # ---------------------------------------------------------------- 输出
 
-def print_table(services: dict, ports: dict) -> None:
+def print_table(services: dict, ports: dict, *, show_archived: bool = False) -> None:
     rows = []
     for name in sorted(services):
         svc = services[name]
+        if svc.get("archived") and not show_archived:
+            continue
         st = service_status(svc, ports, services)
+        label = name + (dim("（归档）") if svc.get("archived") else "")
         rows.append([
-            name,
+            label,
             state_cell(st),
             str(svc.get("port") or "-"),
             str(st.get("pid") or "-"),
@@ -702,10 +707,20 @@ def cmd_list(args, services) -> int:
                          "pid": st.get("pid")}
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
-    print_table(services, ports)
-    running = sum(1 for s in services.values()
-                  if service_status(s, ports, services)["state"] == "running")
-    print(dim(f"\n{len(services)} 个服务，{running} 个在运行"))
+    print_table(services, ports, show_archived=args.all)
+    archived = [n for n, s in services.items() if s.get("archived")]
+    shown = len(services) if args.all else len(services) - len(archived)
+    if shown == 0:
+        print(dim(f"\n{len(archived)} 个服务都已归档，`lsv list --all` 查看。"))
+        return 0
+    shown_names = sorted(services) if args.all else [
+        n for n in sorted(services) if not services[n].get("archived")]
+    running = sum(1 for n in shown_names
+                  if service_status(services[n], ports, services)["state"] == "running")
+    tail = ""
+    if archived and not args.all:
+        tail = f"；另有 {len(archived)} 个已归档，`--all` 查看"
+    print(dim(f"\n{shown} 个服务，{running} 个在运行{tail}"))
     return 0
 
 
@@ -730,14 +745,20 @@ def cmd_status(args, services) -> int:
             print(f"  {'来源':4} {st['via']}")
         if st.get("detail"):
             print(f"  {'补充':4} {st['detail']}")
+        if svc.get("archived"):
+            print(f"  {'归档':4} 是（默认不在首页显示，可显式启动）")
         print(f"  {'定义':4} {svc['_path']}")
         if args.name is None and name != names[-1]:
             print()
     return 0
 
 
-def _bulk_targets(args, services) -> list[str]:
-    """批量命令的目标：显式名字 > --all > autostart 的服务。"""
+def _bulk_targets(args, services, *, include_archived: bool = True) -> list[str]:
+    """批量命令的目标：显式名字 > --all > autostart 的服务。
+
+    显式点名的服务总是可以操作（归档服务也能手动启动）；
+    批量启动 / 重启 / 启用默认跳过归档服务，归档的也不会被 autostart 带起来。
+    """
     names = getattr(args, "names", None)
     if not names and getattr(args, "name", None):
         names = [args.name]
@@ -746,15 +767,18 @@ def _bulk_targets(args, services) -> list[str]:
             get_service(services, n)
         return names
     if getattr(args, "all", False):
-        return sorted(services)
-    auto = sorted(n for n, s in services.items() if s.get("autostart"))
+        if include_archived:
+            return sorted(services)
+        return sorted(n for n, s in services.items() if not s.get("archived"))
+    auto = sorted(n for n, s in services.items()
+                  if s.get("autostart") and not s.get("archived"))
     if not auto:
         raise LsvError("没有标 autostart 的服务，请指定名字或用 --all")
     return auto
 
 
 def cmd_start(args, services) -> int:
-    targets = _bulk_targets(args, services)
+    targets = _bulk_targets(args, services, include_archived=False)
     rc = 0
     for name in targets:
         svc = services[name]
@@ -783,7 +807,7 @@ def cmd_stop(args, services) -> int:
 
 
 def cmd_restart(args, services) -> int:
-    targets = _bulk_targets(args, services)
+    targets = _bulk_targets(args, services, include_archived=False)
     rc = 0
     for name in targets:
         svc = services[name]
@@ -840,6 +864,8 @@ def cmd_doctor(args, services) -> int:
         if autostart and svc["kind"] == "proc" and not uses_systemd(name):
             notes.append(warn("标了 autostart 但没有 systemd 单元，运行 `lsv install " + name + "`"))
             issues += 1
+        if svc.get("archived"):
+            notes.append(dim("已归档"))
         print(f"  {name:20} {state_cell(st):24} {'；'.join(notes)}")
 
     print(bold("\n开机自启"))
@@ -995,7 +1021,7 @@ def cmd_uninstall(args, services) -> int:
 
 
 def cmd_enable(args, services) -> int:
-    targets = _bulk_targets(args, services)
+    targets = _bulk_targets(args, services, include_archived=False)
     for name in targets:
         svc = services[name]
         if uses_systemd(name):
@@ -1033,6 +1059,30 @@ def cmd_disable(args, services) -> int:
             print(f"{ok('disabled')} {name}（docker 不再自动重启）")
         else:
             print(dim(f"{name} 本来就不是开机自启的"))
+    return 0
+
+
+def set_archived(svc: dict, flag: bool) -> None:
+    """归档只改注册表里的标记：服务仍可 status / start / logs，只是默认不露面。"""
+    name = svc["name"]
+    if bool(svc.get("archived")) == bool(flag):
+        print(dim(f"{name} 已经是{'归档' if flag else '未归档'}状态"))
+        return
+    fields = {k: v for k, v in svc.items() if not k.startswith("_")}
+    fields["archived"] = bool(flag)
+    Path(svc["_path"]).write_text(render_toml(fields))
+    print(f"{ok('archived' if flag else 'restored')} {name}")
+
+
+def cmd_archive(args, services) -> int:
+    for name in args.names:
+        set_archived(get_service(services, name), True)
+    return 0
+
+
+def cmd_unarchive(args, services) -> int:
+    for name in args.names:
+        set_archived(get_service(services, name), False)
     return 0
 
 
@@ -1298,6 +1348,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("list", help="列出所有服务及状态（默认命令）")
     sp.add_argument("--json", action="store_true", help="以 JSON 输出")
+    sp.add_argument("--all", action="store_true", help="包括已归档的服务")
     sp.set_defaults(func=cmd_list)
 
     sp = sub.add_parser("status", help="查看服务详情")
@@ -1338,6 +1389,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("edit", help="用 $EDITOR 打开服务定义")
     sp.add_argument("name")
     sp.set_defaults(func=cmd_edit)
+
+    for name, fn, help_text in (
+        ("archive", cmd_archive, "归档：默认不显示，仍可 status / start / logs"),
+        ("unarchive", cmd_unarchive, "取消归档"),
+    ):
+        sp = sub.add_parser(name, help=help_text)
+        sp.add_argument("names", nargs="+", metavar="SERVICE")
+        sp.set_defaults(func=fn)
 
     sp = sub.add_parser("doctor", help="体检：残留状态、开机自启、未登记端口")
     sp.set_defaults(func=cmd_doctor)

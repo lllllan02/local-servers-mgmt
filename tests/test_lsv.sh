@@ -50,6 +50,18 @@ check_fail() { # desc, cmd... (期望非零退出)
   fi
 }
 
+check_absent() { # desc, needle, cmd... (期望输出里没有)
+  local desc="$1" needle="$2"; shift 2
+  local out
+  out="$("$@" 2>&1)"
+  if printf '%s' "$out" | grep -qF -- "$needle"; then
+    FAIL=$((FAIL + 1))
+    printf 'FAIL [%s] %s\n  不应包含: %s\n  实际输出: %s\n' "$CURRENT" "$desc" "$needle" "$out"
+  else
+    PASS=$((PASS + 1))
+  fi
+}
+
 cleanup() {
   lsv stop demo >/dev/null 2>&1 || true
   lsv stop demo2 >/dev/null 2>&1 || true
@@ -169,6 +181,29 @@ CURRENT="端口占位"
 lsv add noport --dir "$TMP/www" --cmd "python3 -I -u -m http.server {port}" >/dev/null 2>&1
 check_out "{port} 无端口时明确报错" "没有设置 port" lsv start noport
 check_out "报错后不留 pid 文件" "stopped" lsv list
+rm -f "$TMP/services/noport.toml"   # 后面批量启动不再需要它（无端口会失败）
+
+# ---------------------------------------------------------------- 12. 归档
+CURRENT="归档"
+check "archive 成功" lsv archive demo
+check_out "重复 archive 幂等" "已经是归档状态" lsv archive demo
+check_out "toml 里记录 archived" "archived = true" grep -F "archived = true" "$TMP/services/demo.toml"
+check_absent "list 默认隐藏归档服务" "demo" lsv list
+check_out "list --all 显示归档标记" "（归档）" lsv list --all
+check_out "list 汇总提示归档数" "另有 1 个已归档" lsv list
+check_out "status 仍可查看" "归档" lsv status demo
+check_out "JSON 保留 archived" "\"archived\": true" lsv list --json
+check "start 归档服务仍可手动启动" lsv start demo
+check_out "归档服务运行中" "running" lsv status demo
+check "stop 归档服务" lsv stop demo
+lsv start --all >/dev/null 2>&1 || true
+check_out "批量启动没有带起归档服务" "stopped" lsv status demo
+lsv stop --all >/dev/null 2>&1 || true
+check "unarchive 成功" lsv unarchive demo
+check_out "重复 unarchive 幂等" "已经是未归档状态" lsv unarchive demo
+check_out "归档标记已移除" "archived = false" grep -F "archived = false" "$TMP/services/demo.toml"
+check_out "unarchive 后回到列表" "demo" lsv list
+check_fail "归档未知服务失败" lsv archive nosuch
 
 # ---------------------------------------------------------------- 结果
 echo

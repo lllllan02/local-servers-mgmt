@@ -24,7 +24,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import lsv  # noqa: E402
 
-ACTIONS = {"start", "stop", "restart"}
+ACTIONS = {"start", "stop", "restart", "archive", "unarchive"}
 TOKEN = secrets.token_urlsafe(24)
 
 
@@ -48,6 +48,7 @@ def services_payload() -> dict:
             "detail": st.get("detail"),
             "uptime_text": lsv.human_dur(st["uptime"]) if st.get("uptime") else None,
             "autostart": svc.get("autostart", False),
+            "archived": svc.get("archived", False),
             "notes": svc.get("notes", ""),
             "systemd": lsv.uses_systemd(name),
         })
@@ -95,6 +96,10 @@ def run_action(name: str, action: str) -> dict:
             lsv.stop_service(svc, quiet=True, services=services)
             time.sleep(0.4)
             lsv.start_service(svc, services)
+        elif action == "archive":
+            lsv.set_archived(svc, True)
+        elif action == "unarchive":
+            lsv.set_archived(svc, False)
         else:  # pragma: no cover - 路由层已过滤
             raise lsv.LsvError(f"未知动作 {action}")
     message = lsv.ANSI_RE.sub("", buf.getvalue()).strip() or "done"

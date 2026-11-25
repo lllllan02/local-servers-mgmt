@@ -50,6 +50,18 @@ class DashboardTest(unittest.TestCase):
              "--port", str(cls.svc_port), "--desc", "测试服务"],
             env=env, check=True, capture_output=True,
         )
+        # 一个已归档的服务：默认不露面，但仍可查看 / 启动
+        subprocess.run(
+            [sys.executable, "-I", str(REPO / "lib" / "lsv.py"), "add", "old",
+             "--dir", str(cls.tmp / "www"),
+             "--cmd", "python3 -I -u -m http.server {port} --bind 127.0.0.1",
+             "--port", "auto", "--desc", "旧原型"],
+            env=env, check=True, capture_output=True,
+        )
+        subprocess.run(
+            [sys.executable, "-I", str(REPO / "lib" / "lsv.py"), "archive", "old"],
+            env=env, check=True, capture_output=True,
+        )
 
         (cls.tmp / "sites.toml").write_text(
             '[[site]]\nname = "内网 Wiki"\nurl = "https://wiki.example.com"\n'
@@ -113,6 +125,7 @@ class DashboardTest(unittest.TestCase):
         body = r.read().decode()
         self.assertEqual(r.headers["Content-Type"], "text/html; charset=utf-8")
         self.assertIn("本地服务", body)
+        self.assertIn("已归档", body)
         self.assertIn(self.token, body)
         self.assertNotIn("__TOKEN__", body)
 
@@ -134,6 +147,36 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(demo["description"], "测试服务")
         self.assertIn(demo["state"], {"running", "stopped"})
         self.assertEqual(demo["kind"], "proc")
+        self.assertFalse(demo["archived"])
+        old = next(s for s in data["services"] if s["name"] == "old")
+        self.assertTrue(old["archived"])
+
+    def test_archive_roundtrip(self):
+        """归档只是标记：payload 带 archived，取消归档后恢复。"""
+        r = self.post("/api/old/unarchive", token=self.token)
+        self.assertTrue(json.loads(r.read())["ok"])
+        old = next(s for s in json.loads(self.get("/api/services").read())["services"]
+                   if s["name"] == "old")
+        self.assertFalse(old["archived"])
+
+        r = self.post("/api/old/archive", token=self.token)
+        self.assertTrue(json.loads(r.read())["ok"])
+        old = next(s for s in json.loads(self.get("/api/services").read())["services"]
+                   if s["name"] == "old")
+        self.assertTrue(old["archived"])
+
+    def test_archived_service_can_still_start(self):
+        """归档服务仍可显式启动。"""
+        self.post("/api/old/start", token=self.token)
+        deadline = time.time() + 12
+        while time.time() < deadline:
+            old = next(s for s in json.loads(self.get("/api/services").read())["services"]
+                       if s["name"] == "old")
+            if old["state"] == "running":
+                break
+            time.sleep(0.2)
+        self.assertEqual(old["state"], "running")
+        self.post("/api/old/stop", token=self.token)
 
     # ------------------------------------------------------------ 常用网站
     def test_sites_lists_valid_links(self):

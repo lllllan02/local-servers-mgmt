@@ -163,6 +163,20 @@
     background: var(--card); font-size: 13px;
   }
   .sites a:hover { border-color: var(--muted); background: var(--hover); }
+  /* ---- 已归档：默认收起，仍可查看和启动 ---- */
+  #archivedWrap { margin-top: 22px; }
+  #archivedWrap > summary {
+    cursor: pointer; font-size: 11px; font-weight: 600; letter-spacing: .06em;
+    color: var(--muted); padding: 4px 2px; user-select: none;
+  }
+  #archivedWrap > summary:hover { color: var(--fg); }
+  #archivedWrap[open] > summary { margin-bottom: 8px; }
+  #archivedWrap table { opacity: .8; }
+  .tag {
+    display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 4px;
+    font-family: var(--sans, inherit); font-size: 10px; font-weight: 500;
+    color: var(--muted); border: 1px solid var(--line); vertical-align: 1px;
+  }
   #toast div {
     background: var(--card); border: 1px solid var(--line); border-radius: 8px;
     padding: 9px 14px; font-size: 13px; max-width: 460px;
@@ -194,6 +208,17 @@
     <tbody id="rows"></tbody>
   </table>
   <div class="empty" id="empty" hidden>还没有登记服务，用 <code>lsv add</code> 添加</div>
+  <details id="archivedWrap" hidden>
+    <summary>已归档 <span id="archivedCount">0</span> 个<span class="dim"> · 不常驻首页，仍可启动</span></summary>
+    <table>
+      <thead>
+        <tr>
+          <th>服务</th><th>状态</th><th>端口</th><th>PID</th><th>位置</th><th></th>
+        </tr>
+      </thead>
+      <tbody id="archivedRows"></tbody>
+    </table>
+  </details>
 </main>
 
 <dialog id="logs">
@@ -272,8 +297,12 @@ function row(s) {
     actions.push(`<button data-act="start" data-name="${esc(s.name)}">启动</button>`);
   }
   actions.push(`<button class="ghost" data-logs="${esc(s.name)}">日志</button>`);
+  actions.push(s.archived
+    ? `<button class="ghost" data-act="unarchive" data-name="${esc(s.name)}">取消归档</button>`
+    : `<button class="ghost" data-act="archive" data-name="${esc(s.name)}">归档</button>`);
+  const tag = s.archived ? '<span class="tag">已归档</span>' : '';
   return `<tr>
-    <td class="name">${esc(s.name)}${s.description ? `<div class="sub">${esc(s.description)}</div>` : ''}</td>
+    <td class="name">${esc(s.name)}${tag}${s.description ? `<div class="sub">${esc(s.description)}</div>` : ''}</td>
     <td>${pill(s)}</td>
     <td class="num">${port}</td>
     <td class="num">${s.pid ?? '<span class="dim">–</span>'}</td>
@@ -291,14 +320,20 @@ async function load() {
     $('#notice').textContent = '无法连接后端：' + e.message;
     return;
   }
-  const list = data.services;
-  const running = list.filter((s) => s.state === 'running').length;
-  $('#summary').textContent = `${list.length} 个服务 · ${running} 个运行中`;
+  const all = data.services;
+  const list = all.filter((s) => !s.archived);
+  const archived = all.filter((s) => s.archived);
+  const running = all.filter((s) => s.state === 'running').length;
+  $('#summary').textContent = `${list.length} 个服务 · ${running} 个运行中`
+    + (archived.length ? ` · ${archived.length} 个已归档` : '');
   $('#notice').textContent = data.errors.length
     ? '注册表有问题：\n' + data.errors.join('\n') : '';
-  $('#empty').hidden = list.length > 0;
+  $('#empty').hidden = all.length > 0;
   $('#tbl').hidden = list.length === 0;
   $('#rows').innerHTML = list.map(row).join('');
+  $('#archivedWrap').hidden = archived.length === 0;
+  $('#archivedCount').textContent = archived.length;
+  $('#archivedRows').innerHTML = archived.map(row).join('');
 }
 
 async function loadSites() {
@@ -358,12 +393,16 @@ async function reloadLogs() {
   }
 }
 
-$('#rows').addEventListener('click', (ev) => {
-  const btn = ev.target.closest('button');
-  if (!btn) return;
-  if (btn.dataset.logs) return void openLogs(btn.dataset.logs);
-  if (btn.dataset.act) return void act(btn.dataset.name, btn.dataset.act, btn);
-});
+function bindRows(sel) {
+  $(sel).addEventListener('click', (ev) => {
+    const btn = ev.target.closest('button');
+    if (!btn) return;
+    if (btn.dataset.logs) return void openLogs(btn.dataset.logs);
+    if (btn.dataset.act) return void act(btn.dataset.name, btn.dataset.act, btn);
+  });
+}
+bindRows('#rows');
+bindRows('#archivedRows');
 
 $('#refresh').addEventListener('click', () => { load(); loadSites(); });
 

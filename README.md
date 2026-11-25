@@ -61,6 +61,7 @@ cmd = "npm run serve"         # 经 bash -lc 执行
 port = 8080
 url = "http://127.0.0.1:8080" # 有这行，网页上端口才可点
 autostart = true
+archived = false              # true = 归档：默认不显示，仍可查看和启动
 notes = "数据在哪、账号在哪、踩过的坑"
 ```
 
@@ -98,13 +99,28 @@ make ports            # 看分配表
 `running` / `stopped` / `dead`（pid 文件残留）/ `conflict`（端口被别的服务占着）/
 `missing`（容器或 compose 文件不存在）。
 
+## 归档服务
+
+不再常用的服务不用删登记，标成归档即可：工作台首页默认不显示，收在底部
+「已归档」折叠区；`lsv list` 默认不列出，`lsv list --all` 才显示。
+
+```bash
+./bin/lsv archive config-audit-prototype    # 归档
+./bin/lsv unarchive config-audit-prototype  # 恢复
+./bin/lsv status config-audit-prototype     # 仍然可查
+./bin/lsv start config-audit-prototype      # 仍然可显式启动
+```
+
+`start --all` / `restart --all` / `enable --all` 会跳过归档服务；显式点名不受限制。
+
 ## 注意
 
 - **`services/*.toml` 是本地数据，不进版本库。** 里面是本机项目路径和启动命令，
   只存在这台机器上；换机器要重新登记。日志、pid 同理。
 - 日志在 `logs/<name>.log`；Python 服务启动命令要带 `-u`，否则日志是空的。
 - 只有用 `lsv start` 起的进程才记录启动参数；在别处手动起的只能靠端口认出来。
-- 删 `services/*.toml` 只是取消登记，不会停掉正在跑的服务。
+- 删 `services/*.toml` 只是取消登记，不会停掉正在跑的服务；不想让它常驻首页
+  用 `lsv archive`，不要删。
 
 ## 测试
 
