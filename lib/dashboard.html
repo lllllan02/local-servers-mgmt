@@ -298,8 +298,12 @@ function row(s) {
   const port = s.port
     ? (href ? `<a href="${esc(href)}" target="_blank" rel="noreferrer">${s.port}</a>`
              : String(s.port))
-    : '<span class="dim">–</span>';
+    : (s.open ? '<span class="dim" title="桌面应用，点「打开」叫出窗口">桌面</span>'
+              : '<span class="dim">–</span>');
   const actions = [];
+  if (s.open) {
+    actions.push(`<button data-act="open" data-name="${esc(s.name)}" title="没在跑就先启动，再把窗口提到前面">打开</button>`);
+  }
   if (s.state === 'running') {
     actions.push(`<button data-act="stop" data-name="${esc(s.name)}">停止</button>`);
     actions.push(`<button data-act="restart" data-name="${esc(s.name)}">重启</button>`);

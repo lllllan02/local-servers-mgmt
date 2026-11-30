@@ -65,6 +65,7 @@ check_absent() { # desc, needle, cmd... (期望输出里没有)
 cleanup() {
   lsv stop demo >/dev/null 2>&1 || true
   lsv stop demo2 >/dev/null 2>&1 || true
+  lsv stop desk >/dev/null 2>&1 || true
   rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -213,6 +214,27 @@ check_out "重复 unarchive 幂等" "已经是未归档状态" lsv unarchive dem
 check_out "归档标记已移除" "archived = false" grep -F "archived = false" "$TMP/services/demo.toml"
 check_out "unarchive 后回到列表" "demo" lsv list
 check_fail "归档未知服务失败" lsv archive nosuch
+
+# ---------------------------------------------------------------- 13. 桌面应用（open）
+CURRENT="桌面应用"
+DESK="$TMP/desk-open.txt"
+check "add --open 成功" lsv add desk --dir "$TMP/www" --cmd "sleep 300" \
+  --open "echo opened >> $DESK" --desc "假桌面应用"
+check_out "toml 里记录 open" "open = \"echo opened >> $DESK\"" \
+  grep -F "open = \"echo opened >> $DESK\"" "$TMP/services/desk.toml"
+check_absent "桌面应用不占端口" "port =" cat "$TMP/services/desk.toml"
+check_out "status 显示打开命令" "打开" lsv status desk
+check_out "open 顺带启动" "started desk" lsv open desk
+check "open 后服务在跑" bash -c "test -f '$TMP/state/desk.pid'"
+check "open 命令被执行" test -s "$DESK"
+check_out "再 open 只置前不重启" "opened desk" lsv open desk
+check_absent "再 open 不重复启动" "started desk" lsv open desk
+check "open 命令被执行三次" bash -c \
+  "for i in \$(seq 20); do [ \$(wc -l < '$DESK') -ge 3 ] && exit 0; sleep 0.1; done; exit 1"
+check_fail "没配 open 的服务不能 open" lsv open demo
+check_out "提示没有 open 命令" "没有配置 open 命令" lsv open demo
+check "停止桌面应用" lsv stop desk
+rm -f "$TMP/services/desk.toml"
 
 # ---------------------------------------------------------------- 结果
 echo

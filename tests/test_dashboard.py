@@ -63,6 +63,14 @@ class DashboardTest(unittest.TestCase):
             [sys.executable, "-I", str(REPO / "lib" / "lsv.py"), "archive", "old"],
             env=env, check=True, capture_output=True,
         )
+        # 一个桌面应用：没有端口，靠 open 命令「打开」（点按钮时先启动再置前）
+        subprocess.run(
+            [sys.executable, "-I", str(REPO / "lib" / "lsv.py"), "add", "desk",
+             "--dir", str(cls.tmp / "www"), "--cmd", "sleep 300",
+             "--open", f"echo launched >> {cls.tmp / 'desk.txt'}",
+             "--desc", "假桌面应用"],
+            env=env, check=True, capture_output=True,
+        )
 
         (cls.tmp / "sites.toml").write_text(
             '[[site]]\nname = "内网 Wiki"\nurl = "https://wiki.example.com"\n'
@@ -94,6 +102,10 @@ class DashboardTest(unittest.TestCase):
     def tearDownClass(cls):
         subprocess.run(
             [sys.executable, "-I", str(REPO / "lib" / "lsv.py"), "stop", "demo"],
+            env=cls.env, capture_output=True,
+        )
+        subprocess.run(
+            [sys.executable, "-I", str(REPO / "lib" / "lsv.py"), "stop", "desk"],
             env=cls.env, capture_output=True,
         )
         cls.proc.terminate()
@@ -278,6 +290,49 @@ class DashboardTest(unittest.TestCase):
         self.post("/api/demo/stop", token=self.token)
         self.assertTrue(self._wait_state("stopped"))
 
+    # ------------------------------------------------------------ 桌面应用
+    def test_desktop_service_payload(self):
+        """桌面应用：没有端口、payload 带 open，前端据此显示「打开」。"""
+        data = json.loads(self.get("/api/services").read())
+        desk = next(s for s in data["services"] if s["name"] == "desk")
+        self.assertTrue(desk["open"])
+        self.assertIsNone(desk["port"])
+        self.assertIsNone(desk["url"])
+        demo = next(s for s in data["services"] if s["name"] == "demo")
+        self.assertFalse(demo["open"])
+
+    def test_open_action_starts_and_launches(self):
+        """点「打开」：没在跑就先启动，再执行 open 命令。"""
+        marker = Path(self.env["LSV_ROOT"]) / "desk.txt"
+        marker.unlink(missing_ok=True)
+
+        r = self.post("/api/desk/open", token=self.token)
+        body = json.loads(r.read())
+        self.assertTrue(body["ok"])
+        self.assertIn("opened", body["message"])
+        self.assertIn("started", body["message"])
+        self.assertTrue(self._wait_state("running", name="desk"))
+
+        deadline = time.time() + 10
+        while time.time() < deadline and not (
+            marker.exists() and "launched" in marker.read_text()
+        ):
+            time.sleep(0.1)
+        self.assertIn("launched", marker.read_text())
+
+        # 已在运行时再点「打开」：只置前，不该报「已在运行」
+        r = self.post("/api/desk/open", token=self.token)
+        self.assertNotIn("已在运行", json.loads(r.read())["message"])
+
+        self.post("/api/desk/stop", token=self.token)
+        self.assertTrue(self._wait_state("stopped", name="desk"))
+
+    def test_open_without_open_command_400(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post("/api/demo/open", token=self.token)
+        self.assertEqual(ctx.exception.code, 400)
+        self.assertIn("open 命令", json.loads(ctx.exception.read())["error"])
+
     # ------------------------------------------------------------ 扫描 / 登记
     def test_discover_requires_token(self):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
@@ -381,10 +436,11 @@ class DashboardTest(unittest.TestCase):
                                      method="POST", headers=h)
         return urllib.request.urlopen(req)
 
-    def _wait_state(self, want: str, timeout: float = 12.0) -> bool:
+    def _wait_state(self, want: str, timeout: float = 12.0,
+                    name: str = "demo") -> bool:
         deadline = time.time() + timeout
         while time.time() < deadline:
-            if self.state_of() == want:
+            if self.state_of(name) == want:
                 return True
             time.sleep(0.2)
         return False

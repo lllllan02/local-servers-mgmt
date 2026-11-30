@@ -24,7 +24,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import lsv  # noqa: E402
 
-ACTIONS = {"start", "stop", "restart", "archive", "unarchive"}
+ACTIONS = {"start", "stop", "restart", "open", "archive", "unarchive"}
 TOKEN = secrets.token_urlsafe(24)
 
 
@@ -41,6 +41,7 @@ def services_payload() -> dict:
             "kind": svc["kind"],
             "port": svc.get("port"),
             "url": lsv.render_url(svc),
+            "open": bool(svc.get("open")),
             "dir": svc.get("dir") or svc.get("container"),
             "state": st["state"],
             "via": st.get("via"),
@@ -96,6 +97,8 @@ def run_action(name: str, action: str) -> dict:
             lsv.stop_service(svc, quiet=True, services=services)
             time.sleep(0.4)
             lsv.start_service(svc, services)
+        elif action == "open":
+            lsv.open_service(svc, services)
         elif action == "archive":
             lsv.set_archived(svc, True)
         elif action == "unarchive":

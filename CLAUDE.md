@@ -36,6 +36,13 @@
   [--autostart] [--start]
 ```
 
+**桌面应用（GUI：没有端口、要弹窗口）加 `--open`、不传 `--port`**，网页上就会多一个
+「打开」按钮（没在跑先启动，再执行 `open` 把窗口置前）：
+
+```bash
+./bin/lsv add cc-switch --dir ~ --cmd 'cc-switch' --open 'cc-switch' --desc '<一句话>'
+```
+
 ## 硬性规则
 
 - **不要执行 `make down` / `lsv stop --all`。** 它会把 cloudcli（3001）一起停掉，

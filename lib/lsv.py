@@ -106,7 +106,7 @@ REQUIRED = {
 def render_toml(fields: dict) -> str:
     """把服务字段写成 TOML。顺序固定，方便 diff。"""
     order = ["name", "description", "kind", "dir", "cmd", "container",
-             "file", "service", "run", "port", "url", "autostart",
+             "file", "service", "run", "port", "url", "open", "autostart",
              "archived", "notes"]
     keys = [k for k in order if k in fields]
     keys += [k for k in fields if k not in order]
@@ -444,6 +444,19 @@ def render_url(svc: dict) -> str | None:
     return url.replace("{port}", str(port))
 
 
+def render_open(svc: dict) -> str:
+    """open 命令和 cmd 一样支持 {port} 占位（桌面应用一般用不到）。"""
+    opener = svc.get("open") or ""
+    if "{port}" not in opener:
+        return opener
+    port = svc.get("port")
+    if not port:
+        raise LsvError(
+            f"{svc.get('name', '?')} 的 open 命令里有 {{port}}，但没有设置 port"
+        )
+    return opener.replace("{port}", str(port))
+
+
 def start_service(svc: dict, services: dict | None = None) -> None:
     name = svc["name"]
     ports = port_map()
@@ -608,6 +621,48 @@ def tail_text(path: Path, n: int) -> str:
     return "\n".join(lines[-n:]) or "（日志为空）"
 
 
+def open_service(svc: dict, services: dict | None = None) -> bool:
+    """像桌面应用那样打开：没在跑就先按注册表启动，再执行 open 命令。
+
+    GUI 应用没有端口可点，注册表里用 open 记「怎么把窗口叫出来」。
+    已经在跑时 open 命令通常只是把窗口提到前面（单实例的应用，
+    如 cc-switch，第二次执行只会聚焦），所以两种情况都执行它。
+    返回是否顺带启动了服务。
+    """
+    name = svc["name"]
+    if not (svc.get("open") or "").strip():
+        raise LsvError(f"{name} 没有配置 open 命令，不能当作桌面应用打开")
+    cmd = render_open(svc)
+
+    started = False
+    if service_status(svc, registry=services)["state"] != "running":
+        start_service(svc, services)
+        started = True
+
+    workdir = Path(svc.get("dir") or Path.home()).expanduser()
+    if not workdir.is_dir():
+        workdir = Path.home()
+    ensure_dirs()
+    log = LOGS_DIR / f"{name}.log"
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    with log.open("ab") as fh:
+        fh.write(f"\n===== {stamp} open: {cmd} =====\n".encode())
+        proc = subprocess.Popen(
+            ["bash", "-lc", cmd],
+            cwd=str(workdir),
+            stdin=subprocess.DEVNULL,
+            stdout=fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
+    print(f"{ok('opened')} {name}（pid {proc.pid}）")
+    time.sleep(0.3)
+    if (code := proc.poll()) not in (None, 0):
+        print(warn(f"  open 命令退出码 {code}，见 logs/{name}.log"))
+    return started
+
+
 # ---------------------------------------------------------------- 输出
 
 def print_table(services: dict, ports: dict, *, show_archived: bool = False) -> None:
@@ -756,7 +811,8 @@ def cmd_status(args, services) -> int:
         print(bold(name) + "  " + state_cell(st))
         for label, key in (("说明", "description"), ("类型", "kind"),
                            ("目录", "dir"), ("容器", "container"),
-                           ("命令", "cmd"), ("端口", "port"), ("地址", "url")):
+                           ("命令", "cmd"), ("端口", "port"), ("地址", "url"),
+                           ("打开", "open")):
             val = render_url(svc) if key == "url" else svc.get(key)
             if val:
                 print(f"  {label:4} {val}")
@@ -840,6 +896,12 @@ def cmd_restart(args, services) -> int:
             print(bad(f"{name}: {e}"))
             rc = 1
     return rc
+
+
+def cmd_open(args, services) -> int:
+    svc = get_service(services, args.name)
+    open_service(svc, services)
+    return 0
 
 
 def cmd_logs(args, services) -> int:
@@ -976,6 +1038,7 @@ def cmd_add(args, services) -> int:
         port = None
     fields["port"] = port
     fields["url"] = args.url or (f"http://127.0.0.1:{port}" if port else None)
+    fields["open"] = args.open or None
     fields["autostart"] = bool(args.autostart)
     fields["notes"] = args.notes or None
     path.write_text(render_toml(fields))
@@ -1386,6 +1449,10 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--all", action="store_true", help="对所有已登记服务执行")
         sp.set_defaults(func=fn)
 
+    sp = sub.add_parser("open", help="打开桌面应用（没在跑就先启动，再执行 open 命令）")
+    sp.add_argument("name")
+    sp.set_defaults(func=cmd_open)
+
     sp = sub.add_parser("logs", help="查看服务日志")
     sp.add_argument("name")
     sp.add_argument("-n", "--lines", type=int, default=50)
@@ -1401,6 +1468,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--run", help="容器不存在时的 docker run 参数（docker）")
     sp.add_argument("--port", help="整数，或 auto 表示从端口池按顺序分配")
     sp.add_argument("--url")
+    sp.add_argument("--open", help="桌面应用的打开命令（GUI 用，经 bash -lc 执行）")
     sp.add_argument("--desc", default="")
     sp.add_argument("--notes", default="")
     sp.add_argument("--autostart", action="store_true", help="标记为应当开机自启")

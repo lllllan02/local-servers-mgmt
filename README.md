@@ -68,6 +68,32 @@ notes = "数据在哪、账号在哪、踩过的坑"
 docker 用 `container`（和可选的 `run`，容器被删时用来重建）；
 compose 用 `file` + `service`。
 
+## 桌面应用（GUI）
+
+桌面应用没有端口可点，注册表里用 `open` 记「怎么把窗口叫出来」：
+
+```toml
+name = "cc-switch"
+description = "CC Switch：切换 Claude Code / Codex 的供应商"
+kind = "proc"
+dir = "/home/you"
+cmd = "cc-switch"
+open = "cc-switch"            # 有这行，网页上才出现「打开」按钮
+autostart = false
+```
+
+工作台里点「打开」：没在跑就先 `lsv start`（GUI 应用启动即出窗口），再执行
+`open` 把窗口提到前面——单实例的应用（如 cc-switch）重复执行只会聚焦，不会开第二个。
+端口列显示「桌面」代替端口号。
+
+```bash
+./bin/lsv add cc-switch --dir ~ --cmd 'cc-switch' --open 'cc-switch' \
+  --desc 'CC Switch：切换供应商'
+./bin/lsv open cc-switch     # 命令行等价
+```
+
+`open` 和 `cmd` 一样经 `bash -lc` 执行，输出追加到 `logs/<name>.log`。
+
 ## 端口分配
 
 所有服务用同一个端口池，按表格顺序取，避开 1024-9999 的常见端口和 Linux
