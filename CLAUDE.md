@@ -36,8 +36,9 @@
   [--autostart] [--start]
 ```
 
-**桌面应用（GUI：没有端口、要弹窗口）加 `--open`、不传 `--port`**，网页上就会多一个
-「打开」按钮（没在跑先启动，再执行 `open` 把窗口置前）：
+**桌面应用（GUI：没有端口、要弹窗口）加 `--open`、不传 `--port`**：页面上的「打开」
+按钮对它是「没在跑先启动，再执行 `open` 把窗口置前」；Web 服务的「打开」则是启动后
+在浏览器打开 `url`。两种服务同一个按钮、同一个 `lsv open <名字>`，端口列只是信息。
 
 ```bash
 ./bin/lsv add cc-switch --dir ~ --cmd 'cc-switch' --open 'cc-switch' --desc '<一句话>'

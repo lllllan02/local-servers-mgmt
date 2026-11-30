@@ -457,6 +457,26 @@ def render_open(svc: dict) -> str:
     return opener.replace("{port}", str(port))
 
 
+def url_opener(url: str) -> str:
+    """没配 open 的 Web 服务，用系统里能用的 opener 打开地址。
+
+    优先级：$LSV_BROWSER（测试或自定义用）→ wslview → xdg-open →
+    WSL 的 explorer.exe（交给 Windows 默认浏览器）→ gio → sensible-browser。
+    """
+    browser = (os.environ.get("LSV_BROWSER") or "").strip()
+    if browser:
+        return f"{browser} {shlex.quote(url)}"
+    for exe, prefix in (("wslview", ""), ("xdg-open", ""),
+                        ("/mnt/c/Windows/explorer.exe", ""),
+                        ("gio", "open "), ("sensible-browser", "")):
+        found = exe if os.path.isabs(exe) else shutil.which(exe)
+        if found and Path(found).exists():
+            return f"{shlex.quote(found)} {prefix}{shlex.quote(url)}"
+    raise LsvError(
+        "找不到能打开网页的程序；设 $LSV_BROWSER（如 LSV_BROWSER=xdg-open）再试"
+    )
+
+
 def start_service(svc: dict, services: dict | None = None) -> None:
     name = svc["name"]
     ports = port_map()
@@ -622,17 +642,23 @@ def tail_text(path: Path, n: int) -> str:
 
 
 def open_service(svc: dict, services: dict | None = None) -> bool:
-    """像桌面应用那样打开：没在跑就先按注册表启动，再执行 open 命令。
+    """统一的「打开」：没在跑就先按注册表启动，再把界面亮出来。
 
-    GUI 应用没有端口可点，注册表里用 open 记「怎么把窗口叫出来」。
-    已经在跑时 open 命令通常只是把窗口提到前面（单实例的应用，
-    如 cc-switch，第二次执行只会聚焦），所以两种情况都执行它。
+    两种服务一套动作：
+      * 桌面应用（有 open 字段）——执行 open 命令把窗口提到前面；
+        单实例的应用（如 cc-switch）第二次执行只会聚焦，不会开第二个。
+      * Web 服务（有 url）——交给系统浏览器打开地址。
+    都没有的服务没有可打开的界面，直接报错。
     返回是否顺带启动了服务。
     """
     name = svc["name"]
-    if not (svc.get("open") or "").strip():
-        raise LsvError(f"{name} 没有配置 open 命令，不能当作桌面应用打开")
-    cmd = render_open(svc)
+    opener = (svc.get("open") or "").strip()
+    url = render_url(svc)
+    if not opener and not url:
+        raise LsvError(
+            f"{name} 既没有 open 命令也没有可用地址，没有能打开的界面"
+        )
+    cmd = render_open(svc) if opener else url_opener(url)
 
     started = False
     if service_status(svc, registry=services)["state"] != "running":
@@ -656,9 +682,12 @@ def open_service(svc: dict, services: dict | None = None) -> bool:
             start_new_session=True,
             close_fds=True,
         )
-    print(f"{ok('opened')} {name}（pid {proc.pid}）")
+    target = url if not opener else name
+    print(f"{ok('opened')} {target}（pid {proc.pid}）")
     time.sleep(0.3)
-    if (code := proc.poll()) not in (None, 0):
+    # 桌面应用的启动器会留着进程；浏览器 opener 经常立刻返回，
+    # 而且 explorer.exe 正常也返回 1，所以只对 open 命令报异常退出码。
+    if opener and (code := proc.poll()) not in (None, 0):
         print(warn(f"  open 命令退出码 {code}，见 logs/{name}.log"))
     return started
 

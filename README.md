@@ -68,9 +68,24 @@ notes = "数据在哪、账号在哪、踩过的坑"
 docker 用 `container`（和可选的 `run`，容器被删时用来重建）；
 compose 用 `file` + `service`。
 
+## 打开服务（统一入口）
+
+页面上每个服务只有一种打开方式：操作区最前面的 **「打开」** 按钮，位置固定、
+行为一致——**没在跑就先启动，再打开界面**。
+
+| 服务类型 | 「打开」做什么 |
+|---|---|
+| Web 服务（有 `url`） | 启动后在浏览器新标签页打开地址；已经在跑就直接开 |
+| 桌面应用（有 `open`） | 启动后执行 `open` 命令，把窗口提到前面 |
+| 纯后台（两者都没有） | 没有可打开的界面，不显示按钮 |
+
+端口列只是信息，不再是链接。命令行等价 `./bin/lsv open <名字>`：Web 服务交给
+系统浏览器（依次尝试 `$LSV_BROWSER` → `wslview` → `xdg-open` → WSL 的
+`explorer.exe` → `gio`），想指定浏览器就 `export LSV_BROWSER=xdg-open`。
+
 ## 桌面应用（GUI）
 
-桌面应用没有端口可点，注册表里用 `open` 记「怎么把窗口叫出来」：
+桌面应用没有端口，注册表里用 `open` 记「怎么把窗口叫出来」：
 
 ```toml
 name = "cc-switch"
@@ -78,21 +93,18 @@ description = "CC Switch：切换 Claude Code / Codex 的供应商"
 kind = "proc"
 dir = "/home/you"
 cmd = "cc-switch"
-open = "cc-switch"            # 有这行，网页上才出现「打开」按钮
+open = "cc-switch"            # 有这行，才能「打开」出窗口
 autostart = false
 ```
 
-工作台里点「打开」：没在跑就先 `lsv start`（GUI 应用启动即出窗口），再执行
-`open` 把窗口提到前面——单实例的应用（如 cc-switch）重复执行只会聚焦，不会开第二个。
-端口列显示「桌面」代替端口号。
+单实例的应用（如 cc-switch）重复执行只会聚焦，不会开第二个。`open` 和 `cmd`
+一样经 `bash -lc` 执行，输出追加到 `logs/<name>.log`。
 
 ```bash
 ./bin/lsv add cc-switch --dir ~ --cmd 'cc-switch' --open 'cc-switch' \
   --desc 'CC Switch：切换供应商'
-./bin/lsv open cc-switch     # 命令行等价
+./bin/lsv open cc-switch
 ```
-
-`open` 和 `cmd` 一样经 `bash -lc` 执行，输出追加到 `logs/<name>.log`。
 
 ## 端口分配
 

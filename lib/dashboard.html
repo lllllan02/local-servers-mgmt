@@ -268,6 +268,7 @@ const safeUrl = (u) => {
 };
 
 let currentLog = null;
+let lastServices = [];
 
 function toast(msg, isErr) {
   const el = document.createElement('div');
@@ -295,14 +296,16 @@ function pill(s) {
 
 function row(s) {
   const href = safeUrl(s.url);
+  // 所有服务统一一个入口：「打开」。
+  // Web 服务 = 浏览器开地址，桌面应用 = 启动/置前窗口。
+  const canOpen = Boolean(href || s.open);
   const port = s.port
-    ? (href ? `<a href="${esc(href)}" target="_blank" rel="noreferrer">${s.port}</a>`
-             : String(s.port))
-    : (s.open ? '<span class="dim" title="桌面应用，点「打开」叫出窗口">桌面</span>'
-              : '<span class="dim">–</span>');
+    ? String(s.port)
+    : (canOpen ? '<span class="dim" title="桌面应用，没有端口">桌面</span>'
+               : '<span class="dim">–</span>');
   const actions = [];
-  if (s.open) {
-    actions.push(`<button data-act="open" data-name="${esc(s.name)}" title="没在跑就先启动，再把窗口提到前面">打开</button>`);
+  if (canOpen) {
+    actions.push(`<button data-open="${esc(s.name)}" title="没在跑就先启动，再打开界面">打开</button>`);
   }
   if (s.state === 'running') {
     actions.push(`<button data-act="stop" data-name="${esc(s.name)}">停止</button>`);
@@ -335,6 +338,7 @@ async function load() {
     return;
   }
   const all = data.services;
+  lastServices = all;
   const list = all.filter((s) => !s.archived);
   const archived = all.filter((s) => s.archived);
   const running = all.filter((s) => s.state === 'running').length;
@@ -380,8 +384,52 @@ async function act(name, action, btn) {
   }
 }
 
-async function openLogs(name) {
-  currentLog = name;
+// 统一的「打开」：Web 服务交浏览器，桌面应用走后端 open 动作。
+// 没在跑的先启动——Web 服务要等它真在监听再跳，免得打开一个空页面。
+async function openService(name, btn) {
+  const s = lastServices.find((x) => x.name === name);
+  const href = safeUrl(s && s.url);
+  if (!href) return act(name, 'open', btn);
+
+  if (s && s.state === 'running') {
+    window.open(href, '_blank', 'noopener');   // 同步开，不会被弹窗拦截
+    return;
+  }
+  btn.disabled = true;
+  const win = window.open('', '_blank');       // 先同步占位，启动后再导航
+  try {
+    await call(`/api/${encodeURIComponent(name)}/start`, { method: 'POST' });
+    if (await waitRunning(name)) {
+      if (win) win.location.replace(href);
+      else window.open(href, '_blank', 'noopener');
+      toast(`${name}: 已启动并打开`);
+    } else {
+      if (win) win.close();
+      toast(`${name}: 已启动，但还没连上，稍后再点「打开」`, true);
+    }
+  } catch (e) {
+    if (win) win.close();
+    toast(e.message.startsWith(name) ? e.message : `${name}: ${e.message}`, true);
+  } finally {
+    btn.disabled = false;
+    load();
+  }
+}
+
+async function waitRunning(name, timeout = 15000) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeout) {
+    try {
+      const data = await call('/api/services');
+      const s = data.services.find((x) => x.name === name);
+      if (s && s.state === 'running') return true;
+    } catch { /* 控制台刚好在重启之类，继续等 */ }
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  return false;
+}
+
+async function openLogs(name) {  currentLog = name;
   $('#logTitle').textContent = `${name} · 日志`;
   $('#logBody').textContent = '读取中…';
   $('#logs').showModal();
@@ -413,6 +461,7 @@ function bindRows(sel) {
     const btn = ev.target.closest('button');
     if (!btn) return;
     if (btn.dataset.logs) return void openLogs(btn.dataset.logs);
+    if (btn.dataset.open) return void openService(btn.dataset.open, btn);
     if (btn.dataset.act) return void act(btn.dataset.name, btn.dataset.act, btn);
   });
 }

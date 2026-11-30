@@ -231,10 +231,28 @@ check_out "再 open 只置前不重启" "opened desk" lsv open desk
 check_absent "再 open 不重复启动" "started desk" lsv open desk
 check "open 命令被执行三次" bash -c \
   "for i in \$(seq 20); do [ \$(wc -l < '$DESK') -ge 3 ] && exit 0; sleep 0.1; done; exit 1"
-check_fail "没配 open 的服务不能 open" lsv open demo
-check_out "提示没有 open 命令" "没有配置 open 命令" lsv open demo
 check "停止桌面应用" lsv stop desk
 rm -f "$TMP/services/desk.toml"
+
+# ---------------------------------------------------------------- 14. 统一「打开」：Web 也走它
+CURRENT="统一打开（Web）"
+lsv add webo --dir "$TMP/www" \
+  --cmd "python3 -I -u -m http.server $PORT --bind 127.0.0.1" \
+  --port "$PORT" --url "http://127.0.0.1:{port}" >/dev/null 2>&1
+export LSV_BROWSER="echo"          # 假浏览器：把地址打到日志里
+check "Web 服务没有 open 命令也能打开" lsv open webo
+check "Web 服务被顺带启动" bash -c "ss -tln | grep -q ':$PORT '"
+check_out "交给浏览器的是真实地址" "http://127.0.0.1:$PORT" lsv logs webo -n 20
+check_out "日志记录 open 动作" "open: echo" lsv logs webo -n 20
+check_out "在跑时再打开不重复启动" "opened http" lsv open webo
+check "停止 Web 服务" lsv stop webo
+unset LSV_BROWSER
+rm -f "$TMP/services/webo.toml"
+
+lsv add noface --dir "$TMP/www" --cmd "sleep 300" --desc "没有界面" >/dev/null 2>&1
+check_fail "没有界面可开的服务 open 失败" lsv open noface
+check_out "提示没有能打开的界面" "没有能打开的界面" lsv open noface
+rm -f "$TMP/services/noface.toml"
 
 # ---------------------------------------------------------------- 结果
 echo

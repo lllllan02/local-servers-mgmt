@@ -40,6 +40,7 @@ class DashboardTest(unittest.TestCase):
         env["LSV_ROOT"] = str(cls.tmp)
         env["LSV_UNIT_DIR"] = str(cls.tmp / "units")
         env["NO_COLOR"] = "1"
+        env["LSV_BROWSER"] = "echo"   # 假浏览器：地址会落到服务日志里
         cls.env = env
 
         # 用 CLI 登记一个服务，顺便验证两条路径共用同一个注册表
@@ -69,6 +70,13 @@ class DashboardTest(unittest.TestCase):
              "--dir", str(cls.tmp / "www"), "--cmd", "sleep 300",
              "--open", f"echo launched >> {cls.tmp / 'desk.txt'}",
              "--desc", "假桌面应用"],
+            env=env, check=True, capture_output=True,
+        )
+        # 纯后台服务：没有端口也没有 open，属于「没有能打开的界面」
+        subprocess.run(
+            [sys.executable, "-I", str(REPO / "lib" / "lsv.py"), "add", "worker",
+             "--dir", str(cls.tmp / "www"), "--cmd", "sleep 300",
+             "--desc", "后台任务"],
             env=env, check=True, capture_output=True,
         )
 
@@ -106,6 +114,10 @@ class DashboardTest(unittest.TestCase):
         )
         subprocess.run(
             [sys.executable, "-I", str(REPO / "lib" / "lsv.py"), "stop", "desk"],
+            env=cls.env, capture_output=True,
+        )
+        subprocess.run(
+            [sys.executable, "-I", str(REPO / "lib" / "lsv.py"), "stop", "worker"],
             env=cls.env, capture_output=True,
         )
         cls.proc.terminate()
@@ -327,11 +339,36 @@ class DashboardTest(unittest.TestCase):
         self.post("/api/desk/stop", token=self.token)
         self.assertTrue(self._wait_state("stopped", name="desk"))
 
-    def test_open_without_open_command_400(self):
+    def test_open_without_interface_400(self):
+        """既没有 url 也没有 open 的服务（纯后台）没有可打开的界面。"""
         with self.assertRaises(urllib.error.HTTPError) as ctx:
-            self.post("/api/demo/open", token=self.token)
+            self.post("/api/worker/open", token=self.token)
         self.assertEqual(ctx.exception.code, 400)
-        self.assertIn("open 命令", json.loads(ctx.exception.read())["error"])
+        self.assertIn("没有能打开的界面", json.loads(ctx.exception.read())["error"])
+
+    def test_open_action_on_web_service(self):
+        """Web 服务走同一个「打开」：先启动，再交给浏览器（LSV_BROWSER 记录地址）。"""
+        self.post("/api/demo/stop", token=self.token)
+        self.assertTrue(self._wait_state("stopped"))
+
+        r = self.post("/api/demo/open", token=self.token)
+        msg = json.loads(r.read())["message"]
+        self.assertIn("started", msg)
+        self.assertIn("opened", msg)
+        self.assertTrue(self._wait_state("running"))
+
+        deadline = time.time() + 10
+        log = ""
+        while time.time() < deadline:
+            log = self.get("/api/demo/logs?n=50",
+                           headers={"X-LSV-Token": self.token}).read().decode()
+            if f"http://127.0.0.1:{self.svc_port}" in log:
+                break
+            time.sleep(0.1)
+        self.assertIn(f"http://127.0.0.1:{self.svc_port}", log)
+        self.assertIn("open:", log)
+
+        self.post("/api/demo/stop", token=self.token)
 
     # ------------------------------------------------------------ 扫描 / 登记
     def test_discover_requires_token(self):
