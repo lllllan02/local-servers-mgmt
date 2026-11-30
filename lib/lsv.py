@@ -426,6 +426,24 @@ def render_cmd(svc: dict) -> str:
     return cmd.replace("{port}", str(port))
 
 
+def render_url(svc: dict) -> str | None:
+    """把 url 里的 {port} 换成实际分配的端口。
+
+    原样留着 {port} 的地址浏览器认不出来，点开只会得到一个
+    about:blank#blocked 的空白页（Chromium 对非法 popup URL 的替换），
+    所以对外输出地址时一律走这里。
+    """
+    url = svc.get("url")
+    if not url:
+        return None
+    if "{port}" not in url:
+        return url
+    port = svc.get("port")
+    if not port:
+        return None
+    return url.replace("{port}", str(port))
+
+
 def start_service(svc: dict, services: dict | None = None) -> None:
     name = svc["name"]
     ports = port_map()
@@ -702,9 +720,11 @@ def cmd_list(args, services) -> int:
         out = {}
         for name, svc in sorted(services.items()):
             st = service_status(svc, ports, services)
-            out[name] = {**{k: v for k, v in svc.items() if not k.startswith("_")},
-                         "state": st["state"], "via": st.get("via"),
-                         "pid": st.get("pid")}
+            row = {k: v for k, v in svc.items() if not k.startswith("_")}
+            row["url"] = render_url(svc)
+            row.update({"state": st["state"], "via": st.get("via"),
+                        "pid": st.get("pid")})
+            out[name] = row
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
     print_table(services, ports, show_archived=args.all)
@@ -737,8 +757,9 @@ def cmd_status(args, services) -> int:
         for label, key in (("说明", "description"), ("类型", "kind"),
                            ("目录", "dir"), ("容器", "container"),
                            ("命令", "cmd"), ("端口", "port"), ("地址", "url")):
-            if svc.get(key):
-                print(f"  {label:4} {svc[key]}")
+            val = render_url(svc) if key == "url" else svc.get(key)
+            if val:
+                print(f"  {label:4} {val}")
         if st.get("pid"):
             print(f"  {'PID':4} {st['pid']}")
         if st.get("via"):

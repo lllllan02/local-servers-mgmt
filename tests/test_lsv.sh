@@ -178,6 +178,15 @@ check_out "assign 分配新端口" "已分配" lsv ports --assign demo
 check_fail "端口池用尽时报错" lsv ports --assign nosuch
 
 CURRENT="端口占位"
+lsv add urlph --dir "$TMP/www" --url "http://127.0.0.1:{port}" --port auto \
+  --cmd "python3 -I -u -m http.server {port}" >/dev/null 2>&1
+URLPHPORT=$(python3 -I -c "import tomllib;d=tomllib.load(open('$TMP/services/urlph.toml','rb'));print(d['port'])")
+check_out "status 里的地址替换 {port}" \
+  "http://127.0.0.1:$URLPHPORT" lsv status urlph
+check_out "注册表里保留占位符" \
+  "url = \"http://127.0.0.1:{port}\"" grep -F 'url = "http://127.0.0.1:{port}"' "$TMP/services/urlph.toml"
+rm -f "$TMP/services/urlph.toml"
+
 lsv add noport --dir "$TMP/www" --cmd "python3 -I -u -m http.server {port}" >/dev/null 2>&1
 check_out "{port} 无端口时明确报错" "没有设置 port" lsv start noport
 check_out "报错后不留 pid 文件" "stopped" lsv list

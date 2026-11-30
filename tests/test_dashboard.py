@@ -47,7 +47,8 @@ class DashboardTest(unittest.TestCase):
             [sys.executable, "-I", str(REPO / "lib" / "lsv.py"), "add", "demo",
              "--dir", str(cls.tmp / "www"),
              "--cmd", f"python3 -I -u -m http.server {cls.svc_port} --bind 127.0.0.1",
-             "--port", str(cls.svc_port), "--desc", "测试服务"],
+             "--port", str(cls.svc_port), "--desc", "测试服务",
+             "--url", "http://127.0.0.1:{port}"],
             env=env, check=True, capture_output=True,
         )
         # 一个已归档的服务：默认不露面，但仍可查看 / 启动
@@ -145,6 +146,9 @@ class DashboardTest(unittest.TestCase):
         demo = next(s for s in data["services"] if s["name"] == "demo")
         self.assertEqual(demo["port"], self.svc_port)
         self.assertEqual(demo["description"], "测试服务")
+        # url 里的 {port} 必须在页面数据里替换掉，否则点端口只会得到
+        # about:blank#blocked
+        self.assertEqual(demo["url"], f"http://127.0.0.1:{self.svc_port}")
         self.assertIn(demo["state"], {"running", "stopped"})
         self.assertEqual(demo["kind"], "proc")
         self.assertFalse(demo["archived"])

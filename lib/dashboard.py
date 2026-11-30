@@ -40,7 +40,7 @@ def services_payload() -> dict:
             "description": svc.get("description", ""),
             "kind": svc["kind"],
             "port": svc.get("port"),
-            "url": svc.get("url"),
+            "url": lsv.render_url(svc),
             "dir": svc.get("dir") or svc.get("container"),
             "state": st["state"],
             "via": st.get("via"),

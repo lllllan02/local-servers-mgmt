@@ -257,6 +257,15 @@ const TOKEN = document.querySelector('meta[name="lsv-token"]').content;
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g,
   (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+// 只给能打开的地址做链接：带 {port} 之类的非法地址浏览器会拒绝弹窗，
+// 新标签页只会剩下 about:blank#blocked。
+const safeUrl = (u) => {
+  if (!u || /[{}]/.test(u)) return null;
+  try {
+    const p = new URL(u);
+    return (p.protocol === 'http:' || p.protocol === 'https:') ? u : null;
+  } catch { return null; }
+};
 
 let currentLog = null;
 
@@ -285,8 +294,9 @@ function pill(s) {
 }
 
 function row(s) {
+  const href = safeUrl(s.url);
   const port = s.port
-    ? (s.url ? `<a href="${esc(s.url)}" target="_blank" rel="noreferrer">${s.port}</a>`
+    ? (href ? `<a href="${esc(href)}" target="_blank" rel="noreferrer">${s.port}</a>`
              : String(s.port))
     : '<span class="dim">–</span>';
   const actions = [];
@@ -345,8 +355,9 @@ async function loadSites() {
     return;
   }
   $('#siteNotice').textContent = data.errors.join('\n');
-  $('#sitesHead').hidden = data.sites.length === 0;
-  $('#sites').innerHTML = data.sites.map((s) =>
+  const sites = data.sites.filter((s) => safeUrl(s.url));
+  $('#sitesHead').hidden = sites.length === 0;
+  $('#sites').innerHTML = sites.map((s) =>
     `<a href="${esc(s.url)}" target="_blank" rel="noreferrer" title="${esc(s.url)}">${esc(s.name)}</a>`
   ).join('');
 }
