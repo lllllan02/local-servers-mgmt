@@ -72,7 +72,11 @@
 - **改完 `lib/` 下的代码，必须 `./bin/lsv restart lsv-ui`。** 控制台是常驻进程，
   启动时就把 `lsv` 模块载入内存了；不重启的话网页上的按钮还在跑旧逻辑
   （踩过：`{port}` 替换没生效，服务以 exit 2 退出）。
-- WSL2，systemd 是 PID 1，但 `Linger=no`——用户级单元不会自动在开机后启动。
+- WSL2，systemd 是 PID 1。linger 已于 2026-12-02 打开（`Linger=yes`），用户级单元
+  可以脱离登录运行。
+- WSL 3.x 默认 `[general] instanceIdleTimeout=15000`：最后一个 `wsl.exe` 客户端退出
+  15 秒后发行版会被销毁，systemd 服务一起没。已在 `C:\Users\sutongbo\.wslconfig`
+  设 `instanceIdleTimeout=-1`、`vmIdleTimeout=-1`，WSL 常驻。
 - 可用的：`tmux`、`docker`、`python3.12`、`ss`、PyYAML。没有 pm2/supervisor。
 - Python 服务往日志文件写时是块缓冲，启动命令必须带 `-u` 或设 `PYTHONUNBUFFERED=1`。
 

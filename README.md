@@ -31,6 +31,22 @@ sudo loginctl enable-linger $USER
 做完这两步，开机后服务自己起来，不用再管。WSL 额外要求发行版本身被拉起
 （Windows 侧计划任务跑一次 `wsl.exe -d <发行版> true`），否则里面没有 systemd 在跑。
 
+WSL 从 2.5.4 起默认在最后一个 `wsl.exe` 客户端退出 15 秒后销毁发行版
+（`[general] instanceIdleTimeout`），后台服务会跟着一起停，看起来就像“关掉终端
+WSL 就退出了”。要让 WSL 常驻，在 Windows 用户目录的 `.wslconfig`（如
+`C:\Users\<用户>\.wslconfig`）里加：
+
+```ini
+[wsl2]
+vmIdleTimeout=-1
+
+[general]
+instanceIdleTimeout=-1
+```
+
+改完要 `wsl --shutdown`（或重启）才生效，会停掉正在跑的服务；这是一条全局设置，
+对所有 WSL 2 发行版生效。
+
 ## 加一个新服务
 
 页面上点右上角 **「扫描新服务」**，留空扫正在运行的进程，填目录扫目录，
