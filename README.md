@@ -175,6 +175,9 @@ make ports            # 看分配表
 
 - **`services/*.toml` 是本地数据，不进版本库。** 里面是本机项目路径和启动命令，
   只存在这台机器上；换机器要重新登记。日志、pid 同理。
+  三个目录各留一个入库的示例：`services/example.toml.example`（字段说明）、
+  `logs/example.log.example`、`state/example.pid.example`。扩展名不是
+  `.toml`，所以不会被当成服务加载。
 - 日志在 `logs/<name>.log`；Python 服务启动命令要带 `-u`，否则日志是空的。
 - 只有用 `lsv start` 起的进程才记录启动参数；在别处手动起的只能靠端口认出来。
 - 删 `services/*.toml` 只是取消登记，不会停掉正在跑的服务；不想让它常驻首页

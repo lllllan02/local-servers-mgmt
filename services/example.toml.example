@@ -1,0 +1,22 @@
+# 服务登记示例。复制成 services/<名字>.toml 才会生效（只有 *.toml 会被读取）。
+# 一般不用手写：用 `lsv add` 或 `lsv discover --write` 生成。
+name = "my-api"
+description = "我的 API 服务"
+kind = "proc"                    # proc | docker | compose
+dir = "/home/you/work/my-api"
+cmd = "python3 -u -m http.server {port} --bind 127.0.0.1"   # 经 bash -lc 执行，{port} 启动时替换
+port = 20010                     # 新服务用 `--port auto` 从 config.toml 的端口池取
+url = "http://127.0.0.1:{port}"  # 有 url，「打开」就在浏览器开它
+# open = "my-app"                # 桌面应用用 open 代替 url/port
+autostart = false                # 开机自启；需要先 `sudo loginctl enable-linger $USER`
+archived = false                 # true = 归档：默认不显示，仍可查看和启动
+notes = "数据在哪、账号存在哪（不写明文密码）、踩过的坑"
+
+# docker 类型：
+#   kind = "docker"
+#   container = "my-db"
+#   run = "-p 127.0.0.1:20011:5432 -v /data/pg:/var/lib/postgresql/data postgres:16"
+# compose 类型：
+#   kind = "compose"
+#   file = "/home/you/work/stack/compose.yml"
+#   service = "web"

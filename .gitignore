@@ -1,15 +1,16 @@
 # 本地服务登记册：只存在本机，记录的是本机项目路径、启动命令，
 # 不随仓库提交。`lsv` 启动时会自己重建这个目录。
-services/
+services/*
+!services/example.toml.example
 
 # 常用网站链接：只存在本机，模板见 sites.example.toml
 sites.toml
 
 # 运行产物
 logs/*
-!logs/.gitkeep
+!logs/example.log.example
 state/*
-!state/.gitkeep
+!state/example.pid.example
 
 # 兜底：零散产物万一写到别处也不进库
 *.log
