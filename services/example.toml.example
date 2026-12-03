@@ -8,6 +8,9 @@ cmd = "python3 -u -m http.server {port} --bind 127.0.0.1"   # 经 bash -lc 执�
 port = 20010                     # 新服务用 `--port auto` 从 config.toml 的端口池取
 url = "http://127.0.0.1:{port}"  # 有 url，「打开」就在浏览器开它
 # open = "my-app"                # 桌面应用用 open 代替 url/port
+# 数据库服务用 DBX 打开（密码从 env 文件读，不写进这里）：
+# open = "/home/you/hik/local-servers/bin/dbx-open --type mysql --port {port} \
+#   --name my-db --env-file ~/.config/my/mysql.env --wait 20"
 autostart = false                # 开机自启；需要先 `sudo loginctl enable-linger $USER`
 archived = false                 # true = 归档：默认不显示，仍可查看和启动
 notes = "数据在哪、账号存在哪（不写明文密码）、踩过的坑"

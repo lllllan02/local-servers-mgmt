@@ -261,6 +261,30 @@ check_fail "没有界面可开的服务 open 失败" lsv open noface
 check_out "提示没有能打开的界面" "没有能打开的界面" lsv open noface
 rm -f "$TMP/services/noface.toml"
 
+# ---------------------------------------------------------------- 15. DBX 深链
+CURRENT="DBX 深链"
+DBXENV="$TMP/dbx.env"
+cat > "$DBXENV" <<'EOF'
+MYSQL_USER=app
+MYSQL_PASSWORD='p@ss&word/+='
+MYSQL_DATABASE=demo_db
+EOF
+DBX_OPEN="$REPO/bin/dbx-open"
+check_out "按类型读取 MYSQL_* 凭据" "user=app" \
+  "$DBX_OPEN" --print --type mysql --port 20005 --name demo-db --env-file "$DBXENV"
+check_out "密码做 URL 编码" "password=p%40ss%26word%2F%2B%3D" \
+  "$DBX_OPEN" --print --type mysql --port 20005 --env-file "$DBXENV"
+check_out "带上数据库名" "database=demo_db" \
+  "$DBX_OPEN" --print --type mysql --port 20005 --env-file "$DBXENV"
+check_out "默认是一次性连接" "one_time=true" \
+  "$DBX_OPEN" --print --type mysql --port 20005 --env-file "$DBXENV"
+check_absent "可关掉一次性连接" "one_time=" \
+  "$DBX_OPEN" --print --type mysql --port 20005 --env-file "$DBXENV" --no-one-time
+check_out "端口原样带入" "port=20005" \
+  "$DBX_OPEN" --print --type mysql --port 20005 --env-file "$DBXENV"
+check_fail "凭据文件不存在时报错" \
+  "$DBX_OPEN" --print --port 20005 --env-file "$TMP/no-such.env"
+
 # ---------------------------------------------------------------- 结果
 echo
 echo "passed: $PASS  failed: $FAIL"

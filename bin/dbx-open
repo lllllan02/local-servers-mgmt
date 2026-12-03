@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""用 DBX 的 connection deep link 打开一个数据库服务。
+
+服务定义里的 open 命令只写连接元数据，密码从 env 文件读取，
+不会出现在 services/*.toml 或 logs/ 的命令行里。
+
+默认 one_time=true：DBX 直接连上，断开后自动删除这条临时连接，
+不会在侧栏里堆积。
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+
+DBX = "dbx"
+
+# 各数据库在 .env 文件里的常见变量名；没显式给 --*-env 时用作默认值。
+DEFAULT_ENV = {
+    "mysql": ("MYSQL_USER", "MYSQL_PASSWORD", "MYSQL_DATABASE"),
+    "mariadb": ("MYSQL_USER", "MYSQL_PASSWORD", "MYSQL_DATABASE"),
+    "postgres": ("PGUSER", "PGPASSWORD", "PGDATABASE"),
+    "postgresql": ("PGUSER", "PGPASSWORD", "PGDATABASE"),
+    "redis": (None, "REDIS_PASSWORD", None),
+}
+
+
+def die(msg: str) -> None:
+    print(f"dbx-open: {msg}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def read_env_file(path: Path) -> dict[str, str]:
+    data: dict[str, str] = {}
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].lstrip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key, val = key.strip(), val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+            val = val[1:-1]
+        if key:
+            data[key] = val
+    return data
+
+
+def value_of(
+    literal: str | None, env_key: str | None, env: dict[str, str]
+) -> str | None:
+    if literal is not None:
+        return literal
+    if env_key:
+        return env.get(env_key)
+    return None
+
+
+def wait_for_port(host: str, port: int, seconds: float) -> bool:
+    """等数据库端口可连；服务刚启动时 MySQL 往往要几秒。"""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            with socket.create_connection((host, port), timeout=0.8):
+                return True
+        except OSError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.3)
+
+
+def dbx_running(app: str) -> bool:
+    """DBX 主进程是否已启动（排除 --ui-backup-worker 之类的子进程）。"""
+    target = os.path.realpath(app)
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            exe = os.path.realpath(f"/proc/{entry}/exe")
+            cmdline = Path(f"/proc/{entry}/cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if exe == target and any(cmdline) and b"--ui-backup-worker" not in cmdline:
+            return True
+    return False
+
+
+def build_link(args, env: dict[str, str]) -> str:
+    params: list[tuple[str, str]] = [
+        ("type", args.type),
+        ("host", args.host),
+        ("port", str(args.port)),
+    ]
+    if args.name:
+        params.append(("name", args.name))
+    for key, val in (
+        ("user", value_of(args.user, args.user_env, env)),
+        ("password", value_of(args.password, args.password_env, env)),
+        ("database", value_of(args.database, args.database_env, env)),
+    ):
+        if val:
+            params.append((key, val))
+    if args.url_params:
+        params.append(("url_params", args.url_params))
+    if args.one_time:
+        params.append(("one_time", "true"))
+    return "dbx://connection/new?" + urllib.parse.urlencode(params)
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(
+        description="用 DBX 打开数据库服务（凭据从 env 文件读取）",
+    )
+    p.add_argument("--type", default="mysql", help="数据库类型（默认 mysql）")
+    p.add_argument("--host", default="127.0.0.1", help="主机（默认 127.0.0.1）")
+    p.add_argument("--port", type=int, required=True, help="端口")
+    p.add_argument("--name", help="DBX 里显示的连接名")
+    p.add_argument("--url-params", help="附加连接参数，如 sslmode=require")
+    p.add_argument("--env-file", help="KEY=VALUE 格式的凭据文件")
+    p.add_argument("--user", help="用户名（直接给出）")
+    p.add_argument("--user-env", help="用户名的 env 变量名")
+    p.add_argument("--password", help="密码（直接给出，不推荐）")
+    p.add_argument("--password-env", help="密码的 env 变量名")
+    p.add_argument("--database", help="数据库名（直接给出）")
+    p.add_argument("--database-env", help="数据库名的 env 变量名")
+    p.add_argument(
+        "--one-time",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="一次性连接，断开后自动删除（默认开启；--no-one-time 保留表单）",
+    )
+    p.add_argument(
+        "--wait",
+        type=float,
+        default=0,
+        help="打开前等端口可连的秒数（默认 0）",
+    )
+    p.add_argument("--print", dest="print_only", action="store_true",
+                   help="只打印深链，不启动 DBX（调试用）")
+    p.add_argument("--app", default=DBX, help=f"DBX 命令（默认 {DBX}）")
+    args = p.parse_args()
+
+    env: dict[str, str] = {}
+    if args.env_file:
+        path = Path(args.env_file).expanduser()
+        if not path.is_file():
+            die(f"凭据文件不存在：{path}")
+        env = read_env_file(path)
+
+    # 没显式指定变量名时，按类型套用常见名字
+    defaults = DEFAULT_ENV.get(args.type.lower(), (None, None, None))
+    if args.user is None and args.user_env is None and args.env_file:
+        args.user_env = defaults[0]
+    if args.password is None and args.password_env is None and args.env_file:
+        args.password_env = defaults[1]
+    if args.database is None and args.database_env is None and args.env_file:
+        args.database_env = defaults[2]
+
+    link = build_link(args, env)
+
+    if args.print_only:
+        print(link)
+        return 0
+
+    if args.wait > 0 and not wait_for_port(args.host, args.port, args.wait):
+        print(
+            f"dbx-open: {args.host}:{args.port} 在 {args.wait:g}s 内没起来，仍尝试打开",
+            file=sys.stderr,
+        )
+
+    app = shutil.which(args.app)
+    if not app:
+        die(f"找不到 {args.app}；先安装 DBX 或加 --app 指定路径")
+
+    def spawn(argv: list[str]) -> subprocess.Popen:
+        return subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+
+    # 先把 DBX 主进程拉起来（不带密码），再交给单实例转发。
+    # 这样带凭据的深链只在一个几十毫秒的短命进程的 argv 里出现，
+    # 不会留在长期驻留的 GUI 进程 argv 里（ps 可见）。
+    if not dbx_running(app):
+        spawn([app])
+        for _ in range(50):
+            if dbx_running(app):
+                break
+            time.sleep(0.1)
+        time.sleep(0.5)   # 等单实例 socket 就绪
+
+    forwarder = spawn([app, link])
+    for _ in range(100):
+        if forwarder.poll() is not None:
+            break
+        time.sleep(0.05)
+
+    print(f"opened DBX → {args.name or args.host}:{args.port}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

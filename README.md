@@ -85,6 +85,19 @@ notes = "数据在哪、账号存在哪、踩过的坑"
 - 有 `url` 的服务，「打开」会开浏览器；有 `open` 的服务，「打开」会执行这条命令。两个都没有的服务没有「打开」按钮。
 - `archived = true` 表示归档：首页和 `lsv list` 默认不显示，仍然可以查看和启动。
 
+### 数据库服务用 DBX 打开
+
+MySQL / PostgreSQL / Redis 没有网页界面，可以用 `bin/dbx-open` 把「打开」接到 DBX：
+
+```toml
+open = "/home/you/hik/local-servers/bin/dbx-open --type mysql --port {port} --name my-db --env-file ~/.config/my/mysql.env --wait 20"
+```
+
+- 它生成 DBX 的 `dbx://connection/new?…` 深链并启动 DBX；默认 `one_time=true`，断开后 DBX 自动删除这条临时连接，不会在侧栏堆积。
+- 凭据只在打开时从 `--env-file` 读：MySQL 默认用 `MYSQL_USER` / `MYSQL_PASSWORD` / `MYSQL_DATABASE`，PostgreSQL 用 `PGUSER` / `PGPASSWORD` / `PGDATABASE`，Redis 用 `REDIS_PASSWORD`；也可以用 `--user-env`、`--password-env`、`--database-env` 指定别的变量名。
+- 密码不写进 `services/*.toml`；`lsv` 日志里只有命令文本（变量名），没有展开后的值。
+- `--wait 20` 先等端口可连再打开，避免容器刚启动、MySQL 还没就绪。调试时加 `--print` 只输出深链、不启动 DBX（输出含密码，不要贴到共享的地方）。
+
 ## 端口
 
 新服务统一从端口池取端口，池在 `config.toml` 里定义，默认是 `20000-20099`。这个范围避开了常见服务端口和 Linux 的临时端口段。

@@ -41,7 +41,7 @@
 
 ## 改代码之后
 
-1. 三套测试全部通过才算完成：`make test`（CLI 107 项、检测器 17 项、Web 32 项）。测试通过 `LSV_ROOT` 和 `LSV_UNIT_DIR` 指向临时目录，不会碰真实注册表。
+1. 三套测试全部通过才算完成：`make test`（CLI 114 项、检测器 19 项、Web 33 项）。测试通过 `LSV_ROOT` 和 `LSV_UNIT_DIR` 指向临时目录，不会碰真实注册表。
 2. 改了 `lib/` 下的代码，必须执行 `./bin/lsv restart lsv-ui`。控制台是常驻进程，不重启的话网页按钮还在跑旧代码。以前就因为这个，`{port}` 替换没生效，服务以 exit 2 退出。
 
 代码结构：`lib/lsv.py` 是命令行（注册表、状态、启停、systemd 单元），`lib/discover.py` 是检测器，`lib/dashboard.py` 和 `lib/dashboard.html` 是 Web 控制台（只绑 127.0.0.1，用 token 鉴权）。
