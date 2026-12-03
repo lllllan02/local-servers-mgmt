@@ -1,4 +1,5 @@
-# 本地服务的一键开关。真正的逻辑在 bin/lsv，这里只是常用命令的短名字。
+# 常用命令的短名字。真正的逻辑在 bin/lsv。
+# 帮助里不列「停止所有」：它会连 cloudcli 一起停掉，请按名字停服务。
 
 SHELL := /bin/bash
 LSV   := ./bin/lsv
@@ -9,17 +10,17 @@ D     ?=
 .PHONY: help up down restart status logs ui doctor boot discover ports test
 
 help:
-	@echo "make up              启动所有已登记服务"
-	@echo "make down            停止所有服务"
-	@echo "make restart         重启所有服务"
-	@echo "make status          状态表"
-	@echo "make ui              启动并在浏览器打开 Web 控制台"
-	@echo "make logs S=<名字>    跟随某个服务的日志"
-	@echo "make doctor          体检"
-	@echo "make discover D=<目录> 扫描目录（不给 D 则扫运行中的）"
-	@echo "make ports           端口分配表"
-	@echo "make boot            生成并启用 systemd 单元（开机自启）"
-	@echo "make test            跑三套测试"
+	@echo "make ui               启动并打开 Web 控制台"
+	@echo "make status           看所有服务状态"
+	@echo "make logs S=<名字>     跟随某个服务的日志"
+	@echo "make discover D=<目录> 扫描目录里的服务（不给 D 就扫正在运行的）"
+	@echo "make ports            端口分配表"
+	@echo "make doctor           体检"
+	@echo "make up / restart     启动 / 重启所有未归档服务"
+	@echo "make boot             所有未归档服务设为开机自启"
+	@echo "make test             跑三套测试"
+	@echo
+	@echo "单个服务用 ./bin/lsv：lsv start|stop|restart|open|logs <名字>"
 
 up:
 	@$(LSV) start --all

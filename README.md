@@ -1,190 +1,164 @@
 # local-servers
 
-本机所有长期后台服务的登记册。每个服务一个 `services/*.toml`，`bin/lsv` 负责
-启停、状态、日志和开机自启。过几周或换台机器，不用再回忆"那服务当初怎么跑的"。
+本机长期服务的登记册和控制台。每个服务登记一次，以后启动、停止、看日志、开机自启都在一个地方做，不用再回忆"当初怎么跑的"。
 
-## 日常操作
-
-```bash
-make up           # 启动所有已登记服务
-make down         # 停止所有
-make status       # 看状态表
-make ui           # 打开 Web 控制台 http://127.0.0.1:8099
-make logs S=hik-log
-make doctor       # 体检：残留进程、开机自启、未登记端口
-```
-
-Makefile 只是快捷方式，等价命令都在 `bin/lsv`。
-
-`start` / `stop` / `restart` / `enable` / `disable` / `install` / `uninstall`
-用同一套目标规则：可以一次给多个名字（`lsv start a b`）；`--all` 表示全部；
-都不给就处理标了 `autostart` 的服务。
-
-## 重启电脑之后
+## 打开控制台
 
 ```bash
-make boot         # 生成 systemd 单元并设为开机自启（一次性）
+make ui        # 启动控制台并在浏览器打开 http://127.0.0.1:8099
 ```
 
-`make boot` 会提醒还需要执行一次：
+页面上能做的事：
+
+- **打开**：没在跑就先启动，再打开界面。Web 服务开浏览器，桌面应用把窗口提到前面。
+- **启动 / 停止 / 重启 / 日志**：每行服务右侧的按钮。
+- **扫描新服务**：右上角。留空扫正在运行的进程和容器，填目录就扫目录；勾选后点「登记选中」。
+- **归档**：不常用的服务收到底部「已归档」，随时可以取消归档。
+
+## 常用命令
+
+| 想做什么 | 命令 |
+|---|---|
+| 看所有服务状态 | `./bin/lsv`（包括归档的：`lsv list --all`） |
+| 启动 / 停止 / 重启 | `lsv start <名字>`、`lsv stop <名字>`、`lsv restart <名字>` |
+| 一次操作多个 | `lsv start a b c` |
+| 打开界面 | `lsv open <名字>` |
+| 看日志 | `lsv logs <名字>`，跟随输出加 `-f` |
+| 看某个服务的详情 | `lsv status <名字>` |
+| 体检 | `lsv doctor`：残留进程、开机自启、没登记的端口 |
+| 端口被谁占了 | `lsv port <端口>` |
+| 归档 / 取消归档 | `lsv archive <名字>`、`lsv unarchive <名字>` |
+
+`lsv` 指 `./bin/lsv`。`make` 里有同名快捷方式，`make help` 可以看。
+
+批量命令（start、stop、restart、enable、disable、install、uninstall）的规则相同：给名字就处理这些服务；加 `--all` 处理全部；什么都不给就处理标了 `autostart` 的服务。start、restart、enable 加 `--all` 时会跳过归档服务。
+
+> 不要用 `make down` 或 `lsv stop --all`：它会连 cloudcli 一起停掉。停服务请按名字停。
+
+## 登记新服务
+
+**目录里有工程文件**（package.json、compose 文件、Procfile、manage.py 等）：
 
 ```bash
-sudo loginctl enable-linger $USER
+lsv discover --dir ~/work/my-api           # 先看找到了什么
+lsv discover --dir ~/work/my-api --write   # 确认后登记
 ```
 
-做完这两步，开机后服务自己起来，不用再管。WSL 额外要求发行版本身被拉起
-（Windows 侧计划任务跑一次 `wsl.exe -d <发行版> true`），否则里面没有 systemd 在跑。
+不带 `--dir` 就扫正在运行、还没登记的服务。
 
-WSL 从 2.5.4 起默认在最后一个 `wsl.exe` 客户端退出 15 秒后销毁发行版
-（`[general] instanceIdleTimeout`），后台服务会跟着一起停，看起来就像“关掉终端
-WSL 就退出了”。要让 WSL 常驻，在 Windows 用户目录的 `.wslconfig`（如
-`C:\Users\<用户>\.wslconfig`）里加：
-
-```ini
-[wsl2]
-vmIdleTimeout=-1
-
-[general]
-instanceIdleTimeout=-1
-```
-
-改完要 `wsl --shutdown`（或重启）才生效，会停掉正在跑的服务；这是一条全局设置，
-对所有 WSL 2 发行版生效。
-
-## 加一个新服务
-
-页面上点右上角 **「扫描新服务」**，留空扫正在运行的进程，填目录扫目录，
-勾选后点「登记选中」。不用开终端。
-
-命令行等价：
+**目录里没有能识别的文件**，就手动登记：
 
 ```bash
-./bin/lsv discover --dir ~/work --write    # 扫目录并登记
-./bin/lsv discover --write                 # 扫正在跑的
+lsv add my-api --dir ~/work/my-api \
+  --cmd 'python3 -u -m http.server {port} --bind 127.0.0.1' \
+  --port auto --desc '我的 API'
 ```
 
-目录里没有可识别的工程文件（package.json / compose / Procfile / manage.py）时：
+- `--port auto` 从端口池取下一个空闲端口，命令里的 `{port}` 在启动时替换成这个端口。
+- 加 `--start` 登记后立即启动，加 `--autostart` 标记为开机自启。
+- 桌面应用（没有端口、要弹窗口）用 `--open '<打开命令>'`，不传 `--port`：
 
-```bash
-./bin/lsv add my-api --dir ~/work/my-api --cmd "npm run serve" \
-  --port 8080 --url http://127.0.0.1:8080 --autostart
-```
+  ```bash
+  lsv add cc-switch --dir ~ --cmd 'cc-switch' --open 'cc-switch' --desc '切换供应商'
+  ```
 
-## 服务长这样
+登记只是写进 `services/<名字>.toml`，不会自动启动。
+
+## 服务定义
+
+每个服务一个 `services/<名字>.toml`。一般由 `lsv add` 或 `discover` 生成，需要改时用 `lsv edit <名字>`。完整字段见 [services/example.toml.example](services/example.toml.example)。
 
 ```toml
 name = "my-api"
-description = "我的 API 服务"
-kind = "proc"                 # proc | docker | compose
+description = "我的 API"
+kind = "proc"                     # proc | docker | compose
 dir = "/home/you/work/my-api"
-cmd = "npm run serve"         # 经 bash -lc 执行
-port = 8080
-url = "http://127.0.0.1:8080" # 有这行，网页上端口才可点
-autostart = true
-archived = false              # true = 归档：默认不显示，仍可查看和启动
-notes = "数据在哪、账号在哪、踩过的坑"
-```
-
-docker 用 `container`（和可选的 `run`，容器被删时用来重建）；
-compose 用 `file` + `service`。
-
-## 打开服务（统一入口）
-
-页面上每个服务只有一种打开方式：操作区最前面的 **「打开」** 按钮，位置固定、
-行为一致——**没在跑就先启动，再打开界面**。
-
-| 服务类型 | 「打开」做什么 |
-|---|---|
-| Web 服务（有 `url`） | 启动后在浏览器新标签页打开地址；已经在跑就直接开 |
-| 桌面应用（有 `open`） | 启动后执行 `open` 命令，把窗口提到前面 |
-| 纯后台（两者都没有） | 没有可打开的界面，不显示按钮 |
-
-端口列只是信息，不再是链接。命令行等价 `./bin/lsv open <名字>`：Web 服务交给
-系统浏览器（依次尝试 `$LSV_BROWSER` → `wslview` → `xdg-open` → WSL 的
-`explorer.exe` → `gio`），想指定浏览器就 `export LSV_BROWSER=xdg-open`。
-
-## 桌面应用（GUI）
-
-桌面应用没有端口，注册表里用 `open` 记「怎么把窗口叫出来」：
-
-```toml
-name = "cc-switch"
-description = "CC Switch：切换 Claude Code / Codex 的供应商"
-kind = "proc"
-dir = "/home/you"
-cmd = "cc-switch"
-open = "cc-switch"            # 有这行，才能「打开」出窗口
+cmd = "python3 -u -m http.server {port} --bind 127.0.0.1"
+port = 20010
+url = "http://127.0.0.1:{port}"
 autostart = false
+notes = "数据在哪、账号存在哪、踩过的坑"
 ```
 
-单实例的应用（如 cc-switch）重复执行只会聚焦，不会开第二个。`open` 和 `cmd`
-一样经 `bash -lc` 执行，输出追加到 `logs/<name>.log`。
+- `kind = "docker"` 用 `container`，可选 `run`（容器被删时用来重建）。
+- `kind = "compose"` 用 `file` 和 `service`。
+- 有 `url` 的服务，「打开」会开浏览器；有 `open` 的服务，「打开」会执行这条命令。两个都没有的服务没有「打开」按钮。
+- `archived = true` 表示归档：首页和 `lsv list` 默认不显示，仍然可以查看和启动。
+
+## 端口
+
+新服务统一从端口池取端口，池在 `config.toml` 里定义，默认是 `20000-20099`。这个范围避开了常见服务端口和 Linux 的临时端口段。
 
 ```bash
-./bin/lsv add cc-switch --dir ~ --cmd 'cc-switch' --open 'cc-switch' \
-  --desc 'CC Switch：切换供应商'
-./bin/lsv open cc-switch
+lsv ports                  # 看分配表
+lsv ports --assign my-api  # 给服务换一个空闲端口，之后 lsv restart my-api
 ```
 
-## 端口分配
+命令和 url 里写的是 `{port}`，所以换端口只需要改 `port` 这一个字段。
 
-所有服务用同一个端口池，按表格顺序取，避开 1024-9999 的常见端口和 Linux
-临时端口段（32768+）。池的定义在 `config.toml`：
+## 状态
 
-```toml
-[ports]
-pool = "20000-20099"
-```
+| 状态 | 意思 |
+|---|---|
+| `running` | 在运行 |
+| `stopped` | 没在运行 |
+| `dead` | pid 文件还在，进程已经没了；`lsv stop <名字>` 可以清理 |
+| `conflict` | 端口被另一个已登记的服务占着，先停那个 |
+| `missing` | 容器或 compose 文件不存在 |
+
+## 开机自启
 
 ```bash
-make ports            # 看分配表
-./bin/lsv ports --all # 列出整个池
-./bin/lsv ports --assign my-api   # 把下一个空闲端口分给它
+lsv enable <名字>     # 生成 systemd 用户单元并启用；docker 服务改成 restart=unless-stopped
+lsv disable <名字>    # 取消
+make boot             # 给所有未归档的服务都设上开机自启
 ```
 
-登记新服务时用 `--port auto`，命令里写 `{port}` 占位，启动时自动替换：
+前提条件是执行过一次 `sudo loginctl enable-linger $USER`（`lsv doctor` 会检查）。
+
+用了 systemd 的服务，`lsv logs` 会改读 journalctl。
+
+### WSL 注意
+
+- 开机后 WSL 发行版要先被拉起来，里面的 systemd 才会运行。可以在 Windows 计划任务里执行一次 `wsl.exe -d <发行版> true`。
+- WSL 默认在最后一个终端关闭 15 秒后停掉发行版，后台服务会一起停。要让 WSL 常驻，在 `C:\Users\<用户>\.wslconfig` 里写：
+
+  ```ini
+  [wsl2]
+  vmIdleTimeout=-1
+
+  [general]
+  instanceIdleTimeout=-1
+  ```
+
+  改完执行 `wsl --shutdown` 才生效。这一步会停掉所有正在运行的服务，而且对所有 WSL 2 发行版都生效。
+
+## 常用网站
+
+控制台顶部可以放一组常用链接。把 [sites.example.toml](sites.example.toml) 复制成 `sites.toml` 再填写，改完刷新页面就能看到。只支持 http(s) 链接，不要在 url 里写 token 或密码。
+
+## 文件在哪
+
+| 路径 | 内容 | 入库 |
+|---|---|---|
+| `services/*.toml` | 服务登记 | 否，只在本机 |
+| `logs/<名字>.log` | 服务输出 | 否 |
+| `state/<名字>.pid` | lsv 启动的进程号 | 否 |
+| `config.toml` | 端口池、doctor 忽略的端口 | 是 |
+| `sites.toml` | 常用网站 | 否 |
+
+每个目录里有一个 `*.example` 示例文件。换机器要重新登记服务。
+
+## 容易踩的坑
+
+- Python 服务的启动命令要带 `-u`（或设置 `PYTHONUNBUFFERED=1`），不然日志是空的。
+- 删除 `services/*.toml` 只是取消登记，不会停掉正在运行的服务。不想在首页看到它，用 `lsv archive`。
+- 不是用 lsv 启动的进程，只能靠端口认出来。
+
+## 开发
 
 ```bash
-./bin/lsv add my-api --dir ~/work/my-api \
-  --cmd "python3 -u -m http.server {port} --bind 127.0.0.1" \
-  --port auto --start
+make test    # 三套测试：CLI、检测器、Web 控制台
 ```
 
-换端口不用改命令，改 TOML 里的 `port` 再 `lsv restart` 即可。
-
-## 状态含义
-
-`running` / `stopped` / `dead`（pid 文件残留）/ `conflict`（端口被别的服务占着）/
-`missing`（容器或 compose 文件不存在）。
-
-## 归档服务
-
-不再常用的服务不用删登记，标成归档即可：工作台首页默认不显示，收在底部
-「已归档」折叠区；`lsv list` 默认不列出，`lsv list --all` 才显示。
-
-```bash
-./bin/lsv archive config-audit-prototype    # 归档
-./bin/lsv unarchive config-audit-prototype  # 恢复
-./bin/lsv status config-audit-prototype     # 仍然可查
-./bin/lsv start config-audit-prototype      # 仍然可显式启动
-```
-
-`start --all` / `restart --all` / `enable --all` 会跳过归档服务；显式点名不受限制。
-
-## 注意
-
-- **`services/*.toml` 是本地数据，不进版本库。** 里面是本机项目路径和启动命令，
-  只存在这台机器上；换机器要重新登记。日志、pid 同理。
-  三个目录各留一个入库的示例：`services/example.toml.example`（字段说明）、
-  `logs/example.log.example`、`state/example.pid.example`。扩展名不是
-  `.toml`，所以不会被当成服务加载。
-- 日志在 `logs/<name>.log`；Python 服务启动命令要带 `-u`，否则日志是空的。
-- 只有用 `lsv start` 起的进程才记录启动参数；在别处手动起的只能靠端口认出来。
-- 删 `services/*.toml` 只是取消登记，不会停掉正在跑的服务；不想让它常驻首页
-  用 `lsv archive`，不要删。
-
-## 测试
-
-```bash
-make test     # CLI + 检测器 + Web 三套
-```
+代码在 `lib/`：`lsv.py` 是命令行，`discover.py` 是服务检测，`dashboard.py` 和 `dashboard.html` 是控制台。改完代码要执行 `lsv restart lsv-ui`，控制台才会用上新代码。
