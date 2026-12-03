@@ -196,6 +196,8 @@ class Handler(BaseHTTPRequestHandler):
 
         for c in cands:
             c["registered_as"] = lsv.registered_owner(c, services)
+            # 登记条目的目录已经不在了（项目被移动）：允许重新登记以更新路径
+            c["stale_as"] = lsv.repair_owner(c, services)
 
         # 只把名字交给前端，登记时按名字回查这份结果，
         # 免得客户端能自己编造 cmd 塞进注册表。

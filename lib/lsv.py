@@ -311,6 +311,21 @@ def uses_systemd(name: str) -> bool:
     return unit_path(name).exists()
 
 
+def missing_dir(svc: dict) -> str | None:
+    """proc 服务登记的工作目录不存在时返回它，否则 None。
+
+    项目被移动、改名或删掉后，注册表里的 dir 就成了死路径：服务既起不来，
+    重新扫描又会因为「同名」被当成已登记而跳过。所有相关判断都走这里。
+    """
+    if svc.get("kind", "proc") != "proc" or not svc.get("dir"):
+        return None
+    try:
+        p = Path(svc["dir"]).expanduser()
+    except (OSError, RuntimeError):
+        return str(svc["dir"])
+    return None if p.is_dir() else str(p)
+
+
 def human_dur(seconds: float) -> str:
     s = max(0, int(seconds))
     d, s = divmod(s, 86400)
@@ -391,6 +406,10 @@ def service_status(svc: dict, ports: dict | None = None, registry: dict | None =
     if pid:
         return {"state": "dead", "via": "pidfile", "pid": pid,
                 "detail": "pid 文件残留，进程已不在"}
+    gone = missing_dir(svc)
+    if gone:
+        return {"state": "missing", "via": None, "pid": None,
+                "detail": f"工作目录不存在：{gone}"}
     return {"state": "stopped", "via": None, "pid": None}
 
 
@@ -545,7 +564,12 @@ def start_service(svc: dict, services: dict | None = None) -> None:
 
     workdir = Path(svc["dir"]).expanduser()
     if not workdir.is_dir():
-        raise LsvError(f"{name} 的工作目录不存在：{workdir}")
+        raise LsvError(
+            f"{name} 的工作目录不存在：{workdir}\n"
+            f"  项目可能被移动或改名了。重新扫描新位置即可更新登记：\n"
+            f"    lsv discover <新的父目录> --write\n"
+            f"  或手动改：lsv edit {name}"
+        )
     log = log_path(name)
     proc = spawn_logged(name, "start", render_cmd(svc), workdir)
     write_pid(name, proc.pid)
@@ -956,7 +980,11 @@ def cmd_doctor(args, services) -> int:
             notes.append(warn("pid 文件残留，可执行 `lsv stop " + name + "` 清理"))
             issues += 1
         if st["state"] == "missing":
-            notes.append(bad("容器不存在"))
+            if svc["kind"] == "proc":
+                notes.append(bad(f"{st.get('detail') or '工作目录不存在'}，"
+                                 "项目可能被移动了；重新扫描新位置可更新登记"))
+            else:
+                notes.append(bad("容器不存在"))
             issues += 1
         if autostart and svc["kind"] == "proc" and not uses_systemd(name):
             notes.append(warn("标了 autostart 但没有 systemd 单元，运行 `lsv install " + name + "`"))
@@ -1223,9 +1251,14 @@ def cmd_discover(args, services) -> int:
 
     rows = [("NAME", "KIND", "PORT", "CONF", "DIR", "依据")]
     for c in cands:
+        fix = repair_owner(c, services)
         owner = registered_owner(c, services)
-        hint = "已登记为 " + owner if owner else (
-            c["evidence"][0] if c["evidence"] else "")
+        if fix:
+            hint = f"已登记为 {fix}（目录已失效，登记将更新路径）"
+        elif owner:
+            hint = "已登记为 " + owner
+        else:
+            hint = c["evidence"][0] if c["evidence"] else ""
         rows.append((c["name"], c["kind"], str(c["port"] or "-"),
                      c["confidence"], c.get("dir") or "-", hint))
 
@@ -1291,15 +1324,78 @@ def registered_owner(cand: dict, services: dict) -> str | None:
     return None
 
 
+def repair_owner(cand: dict, services: dict) -> str | None:
+    """候选已登记、但登记条目的目录已经不在了：应该更新原服务而不是跳过。
+
+    典型场景是项目被移动或改名后重新扫描。返回要更新的服务名，否则 None。
+    """
+    owner = registered_owner(cand, services)
+    if not owner or not cand.get("dir"):
+        return None
+    svc = services.get(owner) or {}
+    gone = missing_dir(svc)
+    if not gone:
+        return None
+    new = _cand_dir(cand)
+    if not new:
+        return None
+    try:
+        if Path(gone).expanduser().resolve() == Path(new).resolve():
+            return None
+    except (OSError, RuntimeError):
+        pass
+    return owner
+
+
+def _repair_service(svc: dict, cand: dict, used_ports: dict) -> list[str]:
+    """把候选的目录/命令/端口写回已登记的服务，返回改动的字段。"""
+    name = svc["name"]
+    changes = {}
+    if cand.get("dir") and str(cand["dir"]) != str(svc.get("dir")):
+        changes["dir"] = cand["dir"]
+    if cand.get("cmd") and str(cand["cmd"]) != str(svc.get("cmd")):
+        changes["cmd"] = cand["cmd"]
+
+    port, old_port = cand.get("port"), svc.get("port")
+    if port and port != old_port:
+        holder = used_ports.get(port)
+        if holder and holder != name:
+            print(warn(f"  {name}：端口 {port} 已被 {holder} 占用，保留原端口 {old_port or '-'}"))
+        else:
+            changes["port"] = port
+            url = svc.get("url") or ""
+            if old_port and re.search(rf":{old_port}\b", url):
+                changes["url"] = re.sub(rf":{old_port}\b", f":{port}", url)
+            elif not url:
+                changes["url"] = f"http://127.0.0.1:{port}"
+            if used_ports.get(old_port) == name:
+                del used_ports[old_port]
+            used_ports[port] = name
+
+    if changes:
+        save_service(svc, **changes)
+        svc.update(changes)
+    return sorted(changes)
+
+
 def adopt(cands, services, *, include_low: bool) -> int:
     ensure_dirs()
-    written = skipped = 0
+    written = updated = skipped = 0
     used_ports = registered_ports(services)
 
     for c in cands:
         name = c["name"]
         owner = registered_owner(c, services)
         if owner:
+            if repair_owner(c, services) == owner:
+                changes = _repair_service(services[owner], c, used_ports)
+                if changes:
+                    print(f"{ok('更新')} {owner} → {c.get('dir') or '-'}（{', '.join(changes)}）")
+                    updated += 1
+                else:
+                    print(dim(f"跳过 {name}：已登记为 {owner}，路径已是最新"))
+                    skipped += 1
+                continue
             if owner == name:
                 print(dim(f"跳过 {name}：已存在"))
             else:
@@ -1338,7 +1434,7 @@ def adopt(cands, services, *, include_low: bool) -> int:
         written += 1
         print(f"{ok('登记')} {name} → services/{name}.toml")
 
-    print(dim(f"\n新登记 {written} 个，跳过 {skipped} 个。用 `lsv list` 查看。"))
+    print(dim(f"\n新登记 {written} 个，更新 {updated} 个，跳过 {skipped} 个。用 `lsv list` 查看。"))
     return 0
 
 

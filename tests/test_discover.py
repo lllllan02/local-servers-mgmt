@@ -236,6 +236,63 @@ class DiscoverWriteTest(unittest.TestCase):
         self.assertFalse((root / "services" / "writer-app.toml").exists())
 
 
+    def test_repairs_registered_service_when_dir_moved(self):
+        """项目目录被移动后重新扫描：更新原条目，而不是当成已登记跳过。"""
+        root = self.tmp / "root-moved"
+        (root / "services").mkdir(parents=True)
+        moved = self.tmp / "moved-app"
+        moved.mkdir(parents=True)
+        (moved / "package.json").write_text(json.dumps({
+            "name": "moved-app", "scripts": {"dev": "vite"},
+            "dependencies": {"vite": "^5"},
+        }))
+        gone = self.tmp / "gone-app"
+        toml = root / "services" / "moved-app.toml"
+        toml.write_text(
+            'name = "moved-app"\nkind = "proc"\n'
+            f'dir = "{gone}"\ncmd = "npm run dev"\n'
+            'port = 5173\nurl = "http://127.0.0.1:5173"\n'
+        )
+        env = dict(os.environ, LSV_ROOT=str(root), NO_COLOR="1")
+        r = subprocess.run(
+            [sys.executable, "-I", str(REPO / "lib" / "lsv.py"),
+             "discover", "--dir", str(moved), "--write"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("更新 moved-app", r.stdout)
+        body = toml.read_text()
+        self.assertIn(f'dir = "{moved.resolve()}"', body)
+        self.assertNotIn(str(gone), body)
+        self.assertIn("更新 1 个", r.stdout)
+
+    def test_missing_dir_shows_up_in_status_and_start_error(self):
+        """登记目录没了要显眼：status 标 missing，start 给出修复办法。"""
+        root = self.tmp / "root-gone"
+        (root / "services").mkdir(parents=True)
+        gone = self.tmp / "no-such-project"
+        (root / "services" / "gone-app.toml").write_text(
+            'name = "gone-app"\nkind = "proc"\n'
+            f'dir = "{gone}"\ncmd = "npm run dev"\n'
+        )
+        env = dict(os.environ, LSV_ROOT=str(root), NO_COLOR="1")
+        st = subprocess.run(
+            [sys.executable, "-I", str(REPO / "lib" / "lsv.py"), "status", "gone-app"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(st.returncode, 0, st.stderr)
+        self.assertIn("missing", st.stdout)
+        self.assertIn("工作目录不存在", st.stdout)
+
+        started = subprocess.run(
+            [sys.executable, "-I", str(REPO / "lib" / "lsv.py"), "start", "gone-app"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertNotEqual(started.returncode, 0)
+        self.assertIn("工作目录不存在", started.stdout)
+        self.assertIn("lsv discover", started.stdout)
+
+
     def test_skips_nested_project_inside_registered_dir(self):
         parent = self.tmp / "parent-project"
         (parent / "sub").mkdir(parents=True)

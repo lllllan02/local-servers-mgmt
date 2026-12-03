@@ -503,13 +503,17 @@ function renderCandidates(where) {
   }
   $('#discList').innerHTML = scanPool.map((c) => {
     const reg = c.registered_as;
-    const cls = reg ? 'cand registered' : `cand ${esc(c.confidence)}`;
-    const box = reg
+    const stale = Boolean(c.stale_as);
+    const locked = reg && !stale;
+    const cls = locked ? 'cand registered' : `cand ${esc(c.confidence)}`;
+    const box = locked
       ? '<input type="checkbox" disabled>'
       : `<input type="checkbox" value="${esc(c.name)}" checked>`;
-    const note = reg
-      ? `已登记为 ${esc(reg)}`
-      : esc((c.evidence || [])[0] || '');
+    const note = stale
+      ? `已登记为 ${esc(c.stale_as)}，目录已失效 · 登记将更新路径`
+      : reg
+        ? `已登记为 ${esc(reg)}`
+        : esc((c.evidence || [])[0] || '');
     return `
     <label class="${cls}">
       ${box}
@@ -522,7 +526,7 @@ function renderCandidates(where) {
     </label>`;
   }).join('');
 
-  const fresh = scanPool.filter((c) => !c.registered_as).length;
+  const fresh = scanPool.filter((c) => !c.registered_as || c.stale_as).length;
   $('#discHint').textContent = fresh === scanPool.length
     ? `${scanPool.length} 个候选 · 来自 ${where}`
     : `${fresh} 个可登记，${scanPool.length - fresh} 个已登记 · 来自 ${where}`;

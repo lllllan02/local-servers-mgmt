@@ -462,6 +462,37 @@ class DashboardTest(unittest.TestCase):
         cand2 = next(c for c in second["candidates"] if c["name"] == "regscan-app")
         self.assertEqual(cand2["registered_as"], "regscan-app")
 
+    def test_discover_can_repair_service_whose_dir_moved(self):
+        """登记目录失效时，候选仍可选，重新登记会把路径改到新位置。"""
+        proj = self.tmp / "moved-scan"
+        proj.mkdir(exist_ok=True)
+        (proj / "package.json").write_text(json.dumps({
+            "name": "moved-scan", "scripts": {"dev": "vite"},
+            "dependencies": {"vite": "^5"},
+        }))
+        toml = self.tmp / "services" / "moved-scan.toml"
+        old = self.tmp / "old-place"
+        toml.write_text(
+            'name = "moved-scan"\nkind = "proc"\n'
+            f'dir = "{old}"\ncmd = "npm run dev"\n'
+            'port = 5173\nurl = "http://127.0.0.1:5173"\n'
+        )
+        q = "?dir=" + urllib.parse.quote(str(proj))
+        data = json.loads(self.get("/api/discover" + q,
+                                   headers={"X-LSV-Token": self.token}).read())
+        cand = next(c for c in data["candidates"] if c["name"] == "moved-scan")
+        self.assertEqual(cand["registered_as"], "moved-scan")
+        self.assertEqual(cand["stale_as"], "moved-scan")
+
+        r = self.post_json("/api/adopt", {"names": ["moved-scan"]},
+                           token=self.token)
+        self.assertIn("更新", json.loads(r.read())["message"])
+        self.assertIn(f'dir = "{proj.resolve()}"', toml.read_text())
+
+        svcs = json.loads(self.get("/api/services").read())["services"]
+        moved = next(s for s in svcs if s["name"] == "moved-scan")
+        self.assertEqual(moved["dir"], str(proj.resolve()))
+
     # ------------------------------------------------------------ 辅助
     def post_json(self, path, payload, token=None):
         data = json.dumps(payload).encode()
