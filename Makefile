@@ -13,7 +13,7 @@ help:
 	@echo "make down            停止所有服务"
 	@echo "make restart         重启所有服务"
 	@echo "make status          状态表"
-	@echo "make ui              打开 Web 控制台"
+	@echo "make ui              启动并在浏览器打开 Web 控制台"
 	@echo "make logs S=<名字>    跟随某个服务的日志"
 	@echo "make doctor          体检"
 	@echo "make discover D=<目录> 扫描目录（不给 D 则扫运行中的）"
@@ -38,8 +38,7 @@ logs:
 	@$(LSV) logs -f "$(S)"
 
 ui:
-	@$(LSV) start lsv-ui >/dev/null 2>&1 || true
-	@echo "控制台： http://127.0.0.1:8099"
+	@$(LSV) open lsv-ui
 
 doctor:
 	@$(LSV) doctor

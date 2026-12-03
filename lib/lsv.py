@@ -143,7 +143,7 @@ def load_services():
         name = str(data.get("name") or path.stem)
         kind = str(data.get("kind") or "proc")
         if kind not in REQUIRED:
-            errors.append(f"{path.name}: kind 必须是 proc 或 docker（现在是 {kind!r}）")
+            errors.append(f"{path.name}: kind 必须是 {' / '.join(REQUIRED)}（现在是 {kind!r}）")
             continue
         missing = [k for k in REQUIRED[kind] if not data.get(k)]
         if missing:
@@ -173,15 +173,37 @@ def get_service(services, name):
         raise LsvError(f"没有登记名为 {name!r} 的服务。已登记：{known}")
 
 
-def ignore_ports() -> set[int]:
+def service_fields(svc: dict) -> dict:
+    """去掉 _path 这类内部字段，剩下的就是要写回 TOML 的内容。"""
+    return {k: v for k, v in svc.items() if not k.startswith("_")}
+
+
+def save_service(svc: dict, **changes) -> None:
+    """改几个字段后写回服务原来的 TOML 文件。"""
+    fields = service_fields(svc)
+    fields.update(changes)
+    Path(svc["_path"]).write_text(render_toml(fields))
+
+
+def registered_ports(services: dict) -> dict[int, str]:
+    """{端口: 服务名}，只含设了端口的服务。"""
+    return {s["port"]: n for n, s in services.items() if s.get("port")}
+
+
+def load_config() -> dict:
+    """读 config.toml；不存在或解析失败都当作空配置。"""
     cfg = ROOT / "config.toml"
-    if not cfg.exists():
-        return set()
     try:
         with cfg.open("rb") as f:
-            data = tomllib.load(f)
-        return {int(p) for p in data.get("doctor", {}).get("ignore_ports", [])}
-    except Exception:
+            return tomllib.load(f)
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+
+
+def ignore_ports() -> set[int]:
+    try:
+        return {int(p) for p in load_config().get("doctor", {}).get("ignore_ports", [])}
+    except (TypeError, ValueError):
         return set()
 
 
@@ -192,30 +214,18 @@ DEFAULT_POOL_SPEC = "20000-20099"
 
 def port_pool() -> list[int]:
     """config.toml 里的 [ports] pool，支持 "20000-20099" 或 [20000, 20003]。"""
-    spec = DEFAULT_POOL_SPEC
-    cfg = ROOT / "config.toml"
-    if cfg.exists():
-        try:
-            with cfg.open("rb") as f:
-                data = tomllib.load(f)
-            spec = data.get("ports", {}).get("pool", spec)
-        except Exception:
-            pass
-
+    spec = load_config().get("ports", {}).get("pool", DEFAULT_POOL_SPEC)
     if isinstance(spec, list):
         return [int(p) for p in spec]
-    if isinstance(spec, str):
-        m = re.fullmatch(r"\s*(\d+)\s*-\s*(\d+)\s*", spec)
-        if m:
-            a, b = int(m.group(1)), int(m.group(2))
-            return list(range(a, b + 1))
-        return [int(x) for x in re.findall(r"\d+", spec)]
-    return list(range(20000, 20100))
+    m = re.fullmatch(r"\s*(\d+)\s*-\s*(\d+)\s*", str(spec))
+    if m:
+        return list(range(int(m.group(1)), int(m.group(2)) + 1))
+    return [int(x) for x in re.findall(r"\d+", str(spec))]
 
 
 def alloc_port(services: dict) -> int:
     """按表格顺序取第一个既没被登记、也没人监听的端口。"""
-    taken = {s.get("port") for s in services.values() if s.get("port")}
+    taken = set(registered_ports(services))
     live = set(port_map())
     for p in port_pool():
         if p not in taken and p not in live:
@@ -224,12 +234,6 @@ def alloc_port(services: dict) -> int:
 
 
 # ---------------------------------------------------------------- 进程与端口
-
-PID_RE = re.compile(r"state/(?P<name>.+)\.pid$")
-
-
-PID_RE = re.compile(r"state/(?P<name>.+)\.pid$")
-
 
 def pidfile(name: str) -> Path:
     return STATE_DIR / f"{name}.pid"
@@ -408,22 +412,26 @@ def state_cell(status: dict) -> str:
 
 # ---------------------------------------------------------------- 动作
 
-def render_cmd(svc: dict) -> str:
-    """把 cmd 里的 {port} 换成实际分配的端口。
+def _fill_port(svc: dict, key: str, label: str) -> str:
+    """把 svc[key] 里的 {port} 换成实际分配的端口。
 
     占位符没被替换就直接交给 shell 的话，服务会以
     『argument port: invalid int value: {port}』这种费解的方式退出，
     所以这里主动报错。
     """
-    cmd = svc.get("cmd") or ""
-    if "{port}" not in cmd:
-        return cmd
+    text = svc.get(key) or ""
+    if "{port}" not in text:
+        return text
     port = svc.get("port")
     if not port:
         raise LsvError(
-            f"{svc.get('name', '?')} 的启动命令里有 {{port}}，但没有设置 port"
+            f"{svc.get('name', '?')} 的{label}里有 {{port}}，但没有设置 port"
         )
-    return cmd.replace("{port}", str(port))
+    return text.replace("{port}", str(port))
+
+
+def render_cmd(svc: dict) -> str:
+    return _fill_port(svc, "cmd", "启动命令")
 
 
 def render_url(svc: dict) -> str | None:
@@ -446,15 +454,7 @@ def render_url(svc: dict) -> str | None:
 
 def render_open(svc: dict) -> str:
     """open 命令和 cmd 一样支持 {port} 占位（桌面应用一般用不到）。"""
-    opener = svc.get("open") or ""
-    if "{port}" not in opener:
-        return opener
-    port = svc.get("port")
-    if not port:
-        raise LsvError(
-            f"{svc.get('name', '?')} 的 open 命令里有 {{port}}，但没有设置 port"
-        )
-    return opener.replace("{port}", str(port))
+    return _fill_port(svc, "open", " open 命令")
 
 
 def url_opener(url: str) -> str:
@@ -475,6 +475,27 @@ def url_opener(url: str) -> str:
     raise LsvError(
         "找不到能打开网页的程序；设 $LSV_BROWSER（如 LSV_BROWSER=xdg-open）再试"
     )
+
+
+def log_path(name: str) -> Path:
+    return LOGS_DIR / f"{name}.log"
+
+
+def spawn_logged(name: str, action: str, cmd: str, workdir: Path) -> subprocess.Popen:
+    """经 bash -lc 在后台跑 cmd，输出追加到 logs/<name>.log，并写一行分隔标记。"""
+    ensure_dirs()
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    with log_path(name).open("ab") as fh:
+        fh.write(f"\n===== {stamp} {action}: {cmd} =====\n".encode())
+        return subprocess.Popen(
+            ["bash", "-lc", cmd],
+            cwd=str(workdir),
+            stdin=subprocess.DEVNULL,
+            stdout=fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
 
 
 def start_service(svc: dict, services: dict | None = None) -> None:
@@ -525,21 +546,8 @@ def start_service(svc: dict, services: dict | None = None) -> None:
     workdir = Path(svc["dir"]).expanduser()
     if not workdir.is_dir():
         raise LsvError(f"{name} 的工作目录不存在：{workdir}")
-    cmd = render_cmd(svc)
-    ensure_dirs()
-    log = LOGS_DIR / f"{name}.log"
-    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-    with log.open("ab") as fh:
-        fh.write(f"\n===== {stamp} start: {cmd} =====\n".encode())
-        proc = subprocess.Popen(
-            ["bash", "-lc", cmd],
-            cwd=str(workdir),
-            stdin=subprocess.DEVNULL,
-            stdout=fh,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-            close_fds=True,
-        )
+    log = log_path(name)
+    proc = spawn_logged(name, "start", render_cmd(svc), workdir)
     write_pid(name, proc.pid)
     time.sleep(1.0)
     if (code := proc.poll()) is not None:
@@ -633,6 +641,12 @@ def stop_service(svc: dict, *, quiet: bool = False, services: dict | None = None
     print(f"{ok('stopped')} {name}（pid {pid}，via {via}）")
 
 
+def restart_service(svc: dict, services: dict | None = None) -> None:
+    stop_service(svc, quiet=True, services=services)
+    time.sleep(0.4)
+    start_service(svc, services)
+
+
 def tail_text(path: Path, n: int) -> str:
     try:
         lines = path.read_text(errors="replace").splitlines()
@@ -668,20 +682,7 @@ def open_service(svc: dict, services: dict | None = None) -> bool:
     workdir = Path(svc.get("dir") or Path.home()).expanduser()
     if not workdir.is_dir():
         workdir = Path.home()
-    ensure_dirs()
-    log = LOGS_DIR / f"{name}.log"
-    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-    with log.open("ab") as fh:
-        fh.write(f"\n===== {stamp} open: {cmd} =====\n".encode())
-        proc = subprocess.Popen(
-            ["bash", "-lc", cmd],
-            cwd=str(workdir),
-            stdin=subprocess.DEVNULL,
-            stdout=fh,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-            close_fds=True,
-        )
+    proc = spawn_logged(name, "open", cmd, workdir)
     target = url if not opener else name
     print(f"{ok('opened')} {target}（pid {proc.pid}）")
     time.sleep(0.3)
@@ -694,13 +695,16 @@ def open_service(svc: dict, services: dict | None = None) -> bool:
 
 # ---------------------------------------------------------------- 输出
 
-def print_table(services: dict, ports: dict, *, show_archived: bool = False) -> None:
+def print_table(services: dict, ports: dict, *, show_archived: bool = False) -> int:
+    """打印状态表，返回其中在运行的服务数。"""
     rows = []
+    running = 0
     for name in sorted(services):
         svc = services[name]
         if svc.get("archived") and not show_archived:
             continue
         st = service_status(svc, ports, services)
+        running += st["state"] == "running"
         label = name + (dim("（归档）") if svc.get("archived") else "")
         rows.append([
             label,
@@ -725,6 +729,7 @@ def print_table(services: dict, ports: dict, *, show_archived: bool = False) -> 
             pad(cell, widths[i]) if i < len(row) - 1 else cell
             for i, cell in enumerate(row)
         ).rstrip())
+    return running
 
 
 # ---------------------------------------------------------------- systemd
@@ -736,9 +741,17 @@ def systemd_escape(text: str) -> str:
 def unit_content(svc: dict) -> str:
     name = svc["name"]
     desc = svc.get("description") or name
-    if svc["kind"] == "docker":
+    if svc["kind"] in ("docker", "compose"):
         docker = shutil.which("docker") or "/usr/bin/docker"
-        container = svc["container"]
+        if svc["kind"] == "docker":
+            start = f"{docker} start {svc['container']}"
+            stop = f"{docker} stop {svc['container']}"
+            timeout = 120
+        else:
+            base = f"{docker} compose -f {svc['file']}"
+            start = f"{base} up -d {svc['service']}"
+            stop = f"{base} stop {svc['service']}"
+            timeout = 180
         return f"""[Unit]
 Description=lsv: {desc}
 After=network-online.target
@@ -747,28 +760,9 @@ After=network-online.target
 Type=oneshot
 RemainAfterExit=yes
 ExecStartPre=/bin/bash -c 'for i in $(seq 30); do {docker} info >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1'
-ExecStart={docker} start {container}
-ExecStop={docker} stop {container}
-TimeoutStartSec=120
-
-[Install]
-WantedBy=default.target
-"""
-    if svc["kind"] == "compose":
-        docker = shutil.which("docker") or "/usr/bin/docker"
-        cfile = svc["file"]
-        target = svc["service"]
-        return f"""[Unit]
-Description=lsv: {desc}
-After=network-online.target
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStartPre=/bin/bash -c 'for i in $(seq 30); do {docker} info >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1'
-ExecStart={docker} compose -f {cfile} up -d {target}
-ExecStop={docker} compose -f {cfile} stop {target}
-TimeoutStartSec=180
+ExecStart={start}
+ExecStop={stop}
+TimeoutStartSec={timeout}
 
 [Install]
 WantedBy=default.target
@@ -811,16 +805,12 @@ def cmd_list(args, services) -> int:
             out[name] = row
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
-    print_table(services, ports, show_archived=args.all)
+    running = print_table(services, ports, show_archived=args.all)
     archived = [n for n, s in services.items() if s.get("archived")]
     shown = len(services) if args.all else len(services) - len(archived)
     if shown == 0:
         print(dim(f"\n{len(archived)} 个服务都已归档，`lsv list --all` 查看。"))
         return 0
-    shown_names = sorted(services) if args.all else [
-        n for n in sorted(services) if not services[n].get("archived")]
-    running = sum(1 for n in shown_names
-                  if service_status(services[n], ports, services)["state"] == "running")
     tail = ""
     if archived and not args.all:
         tail = f"；另有 {len(archived)} 个已归档，`--all` 查看"
@@ -866,8 +856,6 @@ def _bulk_targets(args, services, *, include_archived: bool = True) -> list[str]
     批量启动 / 重启 / 启用默认跳过归档服务，归档的也不会被 autostart 带起来。
     """
     names = getattr(args, "names", None)
-    if not names and getattr(args, "name", None):
-        names = [args.name]
     if names:
         for n in names:
             get_service(services, n)
@@ -916,11 +904,8 @@ def cmd_restart(args, services) -> int:
     targets = _bulk_targets(args, services, include_archived=False)
     rc = 0
     for name in targets:
-        svc = services[name]
         try:
-            stop_service(svc, quiet=True, services=services)
-            time.sleep(0.4)
-            start_service(svc, services)
+            restart_service(services[name], services)
         except LsvError as e:
             print(bad(f"{name}: {e}"))
             rc = 1
@@ -988,7 +973,7 @@ def cmd_doctor(args, services) -> int:
     else:
         print(f"  {warn('✗')} linger 未开启，用户级服务不会在开机后启动")
         print("      sudo loginctl enable-linger " + os.environ.get("USER", "<user>"))
-        print("      （WSL 里若 user 单元仍不自启，见 README「WSL 注意」）")
+        print("      （WSL 里若 user 单元仍不自启，见 README「重启电脑之后」）")
         issues += 1
 
     enabled = run(["systemctl", "is-enabled", "docker"], capture=True, check=False).stdout.strip()
@@ -1000,7 +985,7 @@ def cmd_doctor(args, services) -> int:
         issues += 1
 
     print(bold("\n未被登记的监听端口"))
-    registered = {s.get("port") for s in services.values() if s.get("port")}
+    registered = registered_ports(services)
     unknown = []
     for port in sorted(ports):
         if port in registered or port in ignored:
@@ -1087,21 +1072,8 @@ def cmd_edit(args, services) -> int:
     return 0
 
 
-def resolve_targets(args, services) -> list[str]:
-    if args.names:
-        for n in args.names:
-            get_service(services, n)
-        return args.names
-    if args.service_all:
-        return sorted(services)
-    auto = [n for n, s in services.items() if s.get("autostart")]
-    if not auto:
-        raise LsvError("没有标 autostart 的服务，请指定服务名或用 --all")
-    return sorted(auto)
-
-
 def cmd_install(args, services) -> int:
-    targets = resolve_targets(args, services)
+    targets = _bulk_targets(args, services)
     UNIT_DIR.mkdir(parents=True, exist_ok=True)
     wrote = []
     for name in targets:
@@ -1120,7 +1092,7 @@ def cmd_install(args, services) -> int:
 
 
 def cmd_uninstall(args, services) -> int:
-    targets = resolve_targets(args, services)
+    targets = _bulk_targets(args, services)
     for name in targets:
         path = unit_path(name)
         if path.exists():
@@ -1181,9 +1153,7 @@ def set_archived(svc: dict, flag: bool) -> None:
     if bool(svc.get("archived")) == bool(flag):
         print(dim(f"{name} 已经是{'归档' if flag else '未归档'}状态"))
         return
-    fields = {k: v for k, v in svc.items() if not k.startswith("_")}
-    fields["archived"] = bool(flag)
-    Path(svc["_path"]).write_text(render_toml(fields))
+    save_service(svc, archived=bool(flag))
     print(f"{ok('archived' if flag else 'restored')} {name}")
 
 
@@ -1210,24 +1180,32 @@ def cmd_serve(args, services) -> int:
     return 0
 
 
+def _discover_module():
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import discover
+    return discover
+
+
+def scan_live_candidates(services: dict) -> list[dict]:
+    """正在监听、但还没登记的进程和容器。CLI 和控制台共用。"""
+    disc = _discover_module()
+    cands = disc.scan_live(port_map(), set(registered_ports(services)),
+                           set(services), ignore_ports())
+    cands += disc.scan_containers(
+        {s["container"] for s in services.values() if s.get("container")}
+    )
+    return cands
+
+
 def cmd_discover(args, services) -> int:
     """扫描目录或运行中的服务，把找到的东西登记进来。"""
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import discover as disc
+    disc = _discover_module()
 
-    live = args.dir is None
     root = None
-    if live:
-        ports = port_map()
-        cands = disc.scan_live(
-            ports,
-            {s.get("port") for s in services.values() if s.get("port")},
-            set(services),
-            ignore_ports(),
-        )
-        cands += disc.scan_containers(
-            {s.get("container") for s in services.values() if s.get("container")}
-        )
+    if args.dir is None:
+        cands = scan_live_candidates(services)
     else:
         root = Path(args.dir).expanduser()
         try:
@@ -1316,7 +1294,7 @@ def registered_owner(cand: dict, services: dict) -> str | None:
 def adopt(cands, services, *, include_low: bool) -> int:
     ensure_dirs()
     written = skipped = 0
-    used_ports = {s.get("port"): n for n, s in services.items() if s.get("port")}
+    used_ports = registered_ports(services)
 
     for c in cands:
         name = c["name"]
@@ -1367,7 +1345,7 @@ def adopt(cands, services, *, include_low: bool) -> int:
 def cmd_ports(args, services) -> int:
     """端口分配表：池内按顺序，池外单列。"""
     pool = port_pool()
-    by_port = {s["port"]: n for n, s in services.items() if s.get("port")}
+    by_port = registered_ports(services)
     live = port_map()
 
     if args.assign:
@@ -1409,19 +1387,17 @@ def cmd_ports(args, services) -> int:
 
 
 def set_service_port(svc: dict, port: int) -> None:
-    fields = {k: v for k, v in svc.items() if not k.startswith("_")}
-    old = fields.get("port")
-    fields["port"] = port
-    url = fields.get("url")
+    changes = {"port": port}
+    old, url = svc.get("port"), svc.get("url")
     if url and old and re.search(rf":{old}\b", url):
-        fields["url"] = re.sub(rf":{old}\b", f":{port}", url)
-    Path(svc["_path"]).write_text(render_toml(fields))
+        changes["url"] = re.sub(rf":{old}\b", f":{port}", url)
+    save_service(svc, **changes)
 
 
 def cmd_port(args, services) -> int:
     ports = port_map()
     info = ports.get(args.port)
-    registered = {s.get("port"): n for n, s in services.items() if s.get("port")}
+    registered = registered_ports(services)
     if not info:
         print(f"端口 {args.port} 没有在监听")
         return 1
@@ -1468,17 +1444,24 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("name", nargs="?")
     sp.set_defaults(func=cmd_status)
 
+    # 这几个命令共用一套目标规则：显式名字（可多个）> --all > 标了 autostart 的
     for name, fn, help_text in (
-        ("start", cmd_start, "启动服务（批量见 --all）"),
-        ("stop", cmd_stop, "停止服务（批量见 --all）"),
-        ("restart", cmd_restart, "重启服务（批量见 --all）"),
+        ("start", cmd_start, "启动服务"),
+        ("stop", cmd_stop, "停止服务"),
+        ("restart", cmd_restart, "重启服务"),
+        ("enable", cmd_enable, "设为开机自启并立即启动"),
+        ("disable", cmd_disable, "取消开机自启"),
+        ("install", cmd_install, "只生成 systemd user 单元，不启用"),
+        ("uninstall", cmd_uninstall, "删除 systemd user 单元"),
     ):
-        sp = sub.add_parser(name, help=help_text)
-        sp.add_argument("name", nargs="?", help="服务名；不给则用 --all 或 autostart 的")
-        sp.add_argument("--all", action="store_true", help="对所有已登记服务执行")
+        sp = sub.add_parser(name, help=help_text + "（可给多个名字，或 --all）")
+        sp.add_argument("names", nargs="*", metavar="SERVICE",
+                        help="服务名；不给则处理标了 autostart 的服务")
+        sp.add_argument("--all", action="store_true",
+                        help="对所有已登记服务执行（start/restart/enable 跳过归档的）")
         sp.set_defaults(func=fn)
 
-    sp = sub.add_parser("open", help="打开桌面应用（没在跑就先启动，再执行 open 命令）")
+    sp = sub.add_parser("open", help="打开服务界面（没在跑就先启动；Web 开浏览器，桌面应用执行 open）")
     sp.add_argument("name")
     sp.set_defaults(func=cmd_open)
 
@@ -1518,26 +1501,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("doctor", help="体检：残留状态、开机自启、未登记端口")
     sp.set_defaults(func=cmd_doctor)
-
-    for name, fn, help_text in (
-        ("install", cmd_install, "生成 systemd user 单元"),
-        ("uninstall", cmd_uninstall, "删除 systemd user 单元"),
-    ):
-        sp = sub.add_parser(name, help=help_text)
-        sp.add_argument("names", nargs="*")
-        sp.add_argument("--all", dest="service_all", action="store_true",
-                        help="对所有服务操作（默认只处理标了 autostart 的）")
-        sp.set_defaults(func=fn)
-
-    sp = sub.add_parser("enable", help="设为开机自启并立即启动（批量见 --all）")
-    sp.add_argument("name", nargs="?")
-    sp.add_argument("--all", action="store_true")
-    sp.set_defaults(func=cmd_enable)
-
-    sp = sub.add_parser("disable", help="取消开机自启（批量见 --all）")
-    sp.add_argument("name", nargs="?")
-    sp.add_argument("--all", action="store_true")
-    sp.set_defaults(func=cmd_disable)
 
     sp = sub.add_parser("discover", help="自动检测并登记服务")
     sp.add_argument("--dir", help="扫描这个目录下的项目（不给则扫描运行中的服务）")

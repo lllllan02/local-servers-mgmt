@@ -162,6 +162,13 @@ check "restart --all 成功" lsv restart --all
 check_out "restart 后 running" "running" lsv list
 check "再次 stop --all" lsv stop --all
 check_fail "无名字无 autostart 时 start 报错" lsv start
+lsv add demo3 --dir "$TMP/www" --cmd "sleep 300" >/dev/null 2>&1
+check "start 可一次给多个名字" lsv start demo demo3
+check_out "多个名字都启动了" "running" lsv status demo3
+check "stop 可一次给多个名字" lsv stop demo demo3
+check_out "多个名字都停了" "stopped" lsv status demo3
+check_fail "多个名字里有未知服务时报错" lsv start demo nosuch
+rm -f "$TMP/services/demo3.toml"
 
 # ---------------------------------------------------------------- 11. 端口池
 CURRENT="端口池"

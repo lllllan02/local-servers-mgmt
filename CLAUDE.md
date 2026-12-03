@@ -83,9 +83,9 @@
 ## 改代码后必须做的
 
 ```bash
-./tests/test_lsv.sh                 # CLI，81 项
+./tests/test_lsv.sh                 # CLI，107 项
 python3 -I tests/test_discover.py   # 检测器，17 项
-python3 -I tests/test_dashboard.py  # Web，28 项
+python3 -I tests/test_dashboard.py  # Web，32 项
 # 或一次跑完：make test
 ```
 

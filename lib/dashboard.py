@@ -94,9 +94,7 @@ def run_action(name: str, action: str) -> dict:
         elif action == "stop":
             lsv.stop_service(svc, services=services)
         elif action == "restart":
-            lsv.stop_service(svc, quiet=True, services=services)
-            time.sleep(0.4)
-            lsv.start_service(svc, services)
+            lsv.restart_service(svc, services)
         elif action == "open":
             lsv.open_service(svc, services)
         elif action == "archive":
@@ -185,6 +183,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self.error(400, "depth 必须是整数")
 
+        services, _ = lsv.load_services()
         if target:
             root = Path(target).expanduser()
             if not root.is_dir():
@@ -192,19 +191,9 @@ class Handler(BaseHTTPRequestHandler):
             cands = disc.scan_dir(root, depth)
             where = str(root)
         else:
-            services, _ = lsv.load_services()
-            cands = disc.scan_live(
-                lsv.port_map(),
-                {s.get("port") for s in services.values() if s.get("port")},
-                set(services),
-                lsv.ignore_ports(),
-            )
-            cands += disc.scan_containers(
-                {s.get("container") for s in services.values() if s.get("container")}
-            )
+            cands = lsv.scan_live_candidates(services)
             where = "正在运行的服务"
 
-        services, _ = lsv.load_services()
         for c in cands:
             c["registered_as"] = lsv.registered_owner(c, services)
 

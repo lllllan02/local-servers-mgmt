@@ -16,6 +16,10 @@ make doctor       # 体检：残留进程、开机自启、未登记端口
 
 Makefile 只是快捷方式，等价命令都在 `bin/lsv`。
 
+`start` / `stop` / `restart` / `enable` / `disable` / `install` / `uninstall`
+用同一套目标规则：可以一次给多个名字（`lsv start a b`）；`--all` 表示全部；
+都不给就处理标了 `autostart` 的服务。
+
 ## 重启电脑之后
 
 ```bash
