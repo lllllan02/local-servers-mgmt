@@ -575,6 +575,67 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 400)
         self.assertIn("没有登记", json.loads(ctx.exception.read())["error"])
 
+    # ------------------------------------------------------------ 拖拽排序
+    def test_reorder_groups(self):
+        (self.tmp / "groups" / "zzz.toml").write_text(
+            'name = "zzz"\ndescription = "后加的组"\nmembers = ["desk"]\n'
+        )
+        data = json.loads(self.get("/api/services").read())
+        names = [g["name"] for g in data["groups"]]
+        self.assertIn("zzz", names)
+        order = ["zzz"] + [n for n in names if n != "zzz"]
+
+        r = self.post_json("/api/reorder", {"kind": "groups", "order": order},
+                           token=self.token)
+        self.assertTrue(json.loads(r.read())["ok"])
+
+        data = json.loads(self.get("/api/services").read())
+        self.assertEqual([g["name"] for g in data["groups"]], order)
+        self.assertIn("order = 0", (self.tmp / "groups" / "zzz.toml").read_text())
+
+    def test_reorder_members(self):
+        order = ["demo", "worker"]
+        r = self.post_json(
+            "/api/reorder",
+            {"kind": "members", "group": "pair", "order": order},
+            token=self.token,
+        )
+        self.assertTrue(json.loads(r.read())["ok"])
+
+        data = json.loads(self.get("/api/services").read())
+        pair = next(g for g in data["groups"] if g["name"] == "pair")
+        self.assertEqual(pair["members"], order)
+        self.assertIn('members = ["demo", "worker"]',
+                      (self.tmp / "groups" / "pair.toml").read_text())
+
+    def test_reorder_services(self):
+        data = json.loads(self.get("/api/services").read())
+        names = [s["name"] for s in data["services"]
+                 if not s["archived"] and not s["group"]]
+        self.assertGreater(len(names), 1)
+        order = list(reversed(names))
+
+        r = self.post_json("/api/reorder", {"kind": "services", "order": order},
+                           token=self.token)
+        self.assertTrue(json.loads(r.read())["ok"])
+
+        data = json.loads(self.get("/api/services").read())
+        got = [s["name"] for s in data["services"]
+               if not s["archived"] and not s["group"]]
+        self.assertEqual(got, order)
+
+    def test_reorder_rejects_stale_list(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post_json("/api/reorder", {"kind": "groups", "order": ["pair"]},
+                           token=self.token)
+        self.assertEqual(ctx.exception.code, 400)
+        self.assertIn("已变化", json.loads(ctx.exception.read())["error"])
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post_json("/api/reorder", {"kind": "nope", "order": ["x"]},
+                           token=self.token)
+        self.assertEqual(ctx.exception.code, 400)
+
     # ------------------------------------------------------------ 辅助
     def post_json(self, path, payload, token=None):
         data = json.dumps(payload).encode()

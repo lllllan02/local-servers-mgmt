@@ -35,7 +35,7 @@ def services_payload() -> dict:
     ports = lsv.port_map()
     group_of = lsv.group_name_map(groups)
     out = []
-    for name in sorted(services):
+    for name in sorted(services, key=lambda n: lsv.service_sort_key(n, services[n])):
         svc = services[name]
         st = lsv.service_status(svc, ports, services)
         out.append({
@@ -54,12 +54,13 @@ def services_payload() -> dict:
             "autostart": svc.get("autostart", False),
             "archived": svc.get("archived", False),
             "notes": svc.get("notes", ""),
+            "order": svc.get("order"),
             "group": group_of.get(name),
             "systemd": lsv.uses_systemd(name),
         })
     groups_out = []
-    for gname in sorted(groups):
-        group = groups[gname]
+    for group in sorted(groups.values(), key=lsv.group_sort_key):
+        gname = group["name"]
         st = lsv.group_status(group, services, ports)
         entry = lsv.group_entry(group, services)
         entry_svc = services.get(entry) if entry else None
@@ -70,6 +71,7 @@ def services_payload() -> dict:
             "entry": entry,
             "entry_url": lsv.render_url(entry_svc) if entry_svc else None,
             "entry_open": bool(entry_svc and entry_svc.get("open")),
+            "order": group.get("order"),
             "state": st["state"],
             "running": st["running"],
             "total": st["total"],
@@ -148,6 +150,54 @@ def run_group_action(name: str, action: str) -> dict:
             raise lsv.LsvError(f"未知组动作 {action}")
     message = lsv.ANSI_RE.sub("", buf.getvalue()).strip() or "done"
     return {"ok": not res["failed"], "message": message}
+
+
+def run_reorder(payload: dict) -> dict:
+    """拖拽排序的落盘：组顺序、组内成员顺序、未分组服务顺序。"""
+    kind = payload.get("kind")
+    order = payload.get("order")
+    if (not isinstance(order, list) or not order
+            or not all(isinstance(x, str) and x for x in order)):
+        raise lsv.LsvError("order 必须是非空的名字列表")
+    if len(set(order)) != len(order):
+        raise lsv.LsvError("order 里有重复的名字")
+
+    services, _ = lsv.load_services()
+    groups, _ = lsv.load_groups(services)
+
+    if kind == "members":
+        gname = payload.get("group")
+        if not isinstance(gname, str) or not gname:
+            raise lsv.LsvError("调整成员顺序需要 group")
+        group = lsv.get_group(groups, gname)
+        if set(order) != set(group["members"]):
+            raise lsv.LsvError("成员列表已变化，刷新页面后再拖")
+        group["members"] = list(order)
+        lsv.save_group(group)
+        return {"ok": True, "message": f"{gname}: 成员顺序已保存"}
+
+    if kind == "groups":
+        if set(order) != set(groups):
+            raise lsv.LsvError("组列表已变化，刷新页面后再拖")
+        for i, gname in enumerate(order):
+            group = groups[gname]
+            group["order"] = i * 10
+            lsv.save_group(group)
+        return {"ok": True, "message": "组顺序已保存"}
+
+    if kind == "services":
+        group_of = lsv.group_name_map(groups)
+        expected = {n for n, s in services.items()
+                    if not s.get("archived") and n not in group_of}
+        if set(order) != expected:
+            raise lsv.LsvError("服务列表已变化，刷新页面后再拖")
+        for i, name in enumerate(order):
+            svc = services[name]
+            svc["order"] = i * 10
+            lsv.save_service(svc, order=i * 10)
+        return {"ok": True, "message": "服务顺序已保存"}
+
+    raise lsv.LsvError("未知的排序类型")
 
 
 def log_text(name: str, lines: int) -> str:
@@ -311,6 +361,20 @@ class Handler(BaseHTTPRequestHandler):
         if not self._guard(need_token=True):
             return
         parts = [p for p in urlparse(self.path).path.split("/") if p]
+        if parts == ["api", "reorder"]:
+            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                payload = json.loads(self.rfile.read(length) or b"{}")
+            except json.JSONDecodeError:
+                return self.error(400, "请求体必须是 JSON")
+            if not isinstance(payload, dict):
+                return self.error(400, "请求体必须是 JSON 对象")
+            try:
+                return self.json(200, run_reorder(payload))
+            except lsv.LsvError as e:
+                return self.error(400, str(e))
+            except Exception as e:  # noqa: BLE001
+                return self.error(500, f"{type(e).__name__}: {e}")
         if parts == ["api", "adopt"]:
             try:
                 return self._adopt()

@@ -108,7 +108,7 @@ def render_toml(fields: dict) -> str:
     """把服务字段写成 TOML。顺序固定，方便 diff。"""
     order = ["name", "description", "kind", "dir", "cmd", "container",
              "file", "service", "run", "port", "url", "open", "autostart",
-             "archived", "notes"]
+             "archived", "order", "notes"]
     keys = [k for k in order if k in fields]
     keys += [k for k in fields if k not in order]
 
@@ -156,6 +156,9 @@ def load_services():
         if "port" in data and not isinstance(data["port"], int):
             errors.append(f"{path.name}: port 必须是整数")
             continue
+        if "order" in data and not isinstance(data["order"], int):
+            errors.append(f"{path.name}: order 必须是整数（拖动排序时自动写入）")
+            continue
         data.setdefault("description", "")
         data.setdefault("autostart", False)
         data.setdefault("archived", False)
@@ -172,6 +175,20 @@ def get_service(services, name):
     except KeyError:
         known = ", ".join(sorted(services)) or "（无）"
         raise LsvError(f"没有登记名为 {name!r} 的服务。已登记：{known}")
+
+
+# 拖动排序写在 toml 的 order 字段里；没写过的排在最后、按名字兜底。
+ORDER_LAST = float("inf")
+
+
+def service_sort_key(name: str, svc: dict):
+    order = svc.get("order")
+    return (order if isinstance(order, int) else ORDER_LAST, name)
+
+
+def group_sort_key(group: dict):
+    order = group.get("order")
+    return (order if isinstance(order, int) else ORDER_LAST, group["name"])
 
 
 def service_fields(svc: dict) -> dict:
@@ -242,6 +259,9 @@ def load_groups(services: dict):
         entry = data.get("entry")
         if entry is not None and entry not in members:
             errors.append(f"{path.name}: entry {entry!r} 不在 members 里")
+            continue
+        if "order" in data and not isinstance(data["order"], int):
+            errors.append(f"{path.name}: order 必须是整数（拖动排序时自动写入）")
             continue
 
         data.setdefault("description", "")
@@ -1421,6 +1441,7 @@ def render_group_toml(group: dict) -> str:
         "description": group.get("description") or None,
         "members": group["members"],
         "entry": group.get("entry") or None,
+        "order": group.get("order"),
     }
     return render_toml(fields)
 
@@ -1438,8 +1459,8 @@ def print_groups(groups: dict, services: dict) -> int:
         return 0
     ports = port_map()
     width = max(len(n) for n in services) if services else 8
-    for gname in sorted(groups):
-        group = groups[gname]
+    for group in sorted(groups.values(), key=group_sort_key):
+        gname = group["name"]
         st = group_status(group, services, ports)
         entry = group_entry(group, services)
         desc = group.get("description") or ""

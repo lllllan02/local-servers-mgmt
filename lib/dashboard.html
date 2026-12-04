@@ -207,6 +207,17 @@
     content: "└"; color: var(--muted); margin-right: 7px; opacity: .7;
   }
   tr.ghead td.actions button { margin-left: 6px; }
+  /* ---- 拖拽排序：只有把手可拖，整行做落点 ---- */
+  .grip {
+    display: inline-block; margin-right: 6px; color: var(--muted);
+    cursor: grab; user-select: none; font-size: 13px; opacity: .5;
+    vertical-align: -1px;
+  }
+  .grip:hover { opacity: 1; color: var(--fg); }
+  .grip:active { cursor: grabbing; }
+  tr.dragging { opacity: .4; }
+  tr.drop-before td { box-shadow: inset 0 2px 0 var(--muted); }
+  tr.drop-after td { box-shadow: inset 0 -2px 0 var(--muted); }
 </style>
 </head>
 <body>
@@ -321,7 +332,8 @@ function pill(s) {
   return `<span class="pill ${esc(s.state)}"><i></i>${esc(s.state)}${up}</span>`;
 }
 
-function row(s, grouped = false) {
+function row(s, opts = {}) {
+  const { grouped = false, drag = null } = opts;
   const href = safeUrl(s.url);
   // 所有服务统一一个入口：「打开」。
   // Web 服务 = 浏览器开地址，桌面应用 = 启动/置前窗口。
@@ -346,14 +358,27 @@ function row(s, grouped = false) {
     : `<button class="ghost" data-act="archive" data-name="${esc(s.name)}">归档</button>`);
   const tag = (s.archived ? '<span class="tag">已归档</span>' : '')
     + (!grouped && s.group ? `<span class="tag">组 ${esc(s.group)}</span>` : '');
-  return `<tr${grouped ? ' class="member"' : ''}>
-    <td class="name">${esc(s.name)}${tag}${s.description ? `<div class="sub">${esc(s.description)}</div>` : ''}</td>
+  const grip = drag ? gripHtml(drag.kind, drag.group, s.name) : '';
+  const drop = drag
+    ? ` data-drop-kind="${esc(drag.kind)}"`
+      + (drag.group ? ` data-drop-group="${esc(drag.group)}"` : '')
+      + ` data-drop-name="${esc(s.name)}"`
+    : '';
+  return `<tr${grouped ? ' class="member"' : ''}${drop}>
+    <td class="name">${grip}${esc(s.name)}${tag}${s.description ? `<div class="sub">${esc(s.description)}</div>` : ''}</td>
     <td>${pill(s)}</td>
     <td class="num">${port}</td>
     <td class="num">${s.pid ?? '<span class="dim">–</span>'}</td>
     <td class="where" title="${esc(s.dir || '')}">${esc(s.dir || '–')}</td>
     <td class="actions">${actions.join('')}</td>
   </tr>`;
+}
+
+// 拖拽把手：只有把手可拖，避免和行内按钮、组头点击冲突。
+function gripHtml(kind, group, name) {
+  return `<span class="grip" draggable="true" data-drag-kind="${esc(kind)}"`
+    + (group ? ` data-drag-group="${esc(group)}"` : '')
+    + ` data-drag-name="${esc(name)}" title="拖动调整顺序">⠿</span>`;
 }
 
 // 组头：一行显示整组状态和组级按钮；点这一行展开 / 收起成员。
@@ -377,8 +402,9 @@ function groupHead(g) {
   }
   actions.push(`<button class="ghost" data-gact="restart" data-group="${esc(g.name)}">重启</button>`);
   const entryText = g.entry_url || (g.entry ? `入口 ${g.entry}` : '没有可打开的入口');
-  return `<tr class="ghead" data-gtoggle="${esc(g.name)}" aria-expanded="${open}">
-    <td class="gname"><span class="chev">${open ? '▾' : '▸'}</span>${esc(g.name)}${g.description ? `<div class="sub">${esc(g.description)}</div>` : ''}</td>
+  return `<tr class="ghead" data-gtoggle="${esc(g.name)}" aria-expanded="${open}"
+              data-drop-kind="groups" data-drop-name="${esc(g.name)}">
+    <td class="gname">${gripHtml('groups', null, g.name)}<span class="chev">${open ? '▾' : '▸'}</span>${esc(g.name)}${g.description ? `<div class="sub">${esc(g.description)}</div>` : ''}</td>
     <td>${pill}</td>
     <td class="num dim">–</td>
     <td class="num dim">–</td>
@@ -400,12 +426,17 @@ function renderRows() {
     rows.push(groupHead(g));
     // 收起时成员不渲染，但也要记下它们属于组，避免在列表底部重复出现
     if (expandedGroups.has(g.name)) {
-      for (const s of members) rows.push(row(s, true));
+      for (const s of members) {
+        rows.push(row(s, { grouped: true,
+                           drag: { kind: 'members', group: g.name } }));
+      }
     }
     for (const s of members) used.add(s.name);
   }
   for (const s of list) {
-    if (!used.has(s.name)) rows.push(row(s));
+    if (!used.has(s.name)) {
+      rows.push(row(s, { drag: { kind: 'services', group: null } }));
+    }
   }
   $('#rows').innerHTML = rows.join('');
 }
@@ -612,6 +643,8 @@ function bindRows(sel) {
   $(sel).addEventListener('click', (ev) => {
     const btn = ev.target.closest('button');
     if (!btn) {
+      // 拖拽把手不触发展开 / 收起
+      if (ev.target.closest('.grip')) return;
       // 点组头（按钮以外的地方）展开 / 收起成员
       const head = ev.target.closest('tr.ghead');
       if (head && head.dataset.gtoggle) toggleGroup(head.dataset.gtoggle);
@@ -626,6 +659,128 @@ function bindRows(sel) {
 }
 bindRows('#rows');
 bindRows('#archivedRows');
+
+// ------------------------------------------------------------------ 拖拽排序
+let dragState = null;
+
+function dropRowFor(ev) {
+  const tr = ev.target.closest('tr[data-drop-kind]');
+  if (!tr || !dragState) return null;
+  if (tr.dataset.dropKind !== dragState.kind) return null;
+  if (dragState.kind === 'members'
+      && tr.dataset.dropGroup !== dragState.group) return null;
+  return tr;
+}
+
+function clearDropMarks() {
+  $('#rows').querySelectorAll('.drop-before,.drop-after')
+    .forEach((el) => el.classList.remove('drop-before', 'drop-after'));
+}
+
+function clearDragMarks() {
+  $('#rows').querySelectorAll('.dragging')
+    .forEach((el) => el.classList.remove('dragging'));
+}
+
+function dropAfterRow(ev, tr) {
+  const r = tr.getBoundingClientRect();
+  return ev.clientY > r.top + r.height / 2;
+}
+
+function moveInList(list, from, to, after) {
+  const arr = list.filter((x) => x !== from);
+  let i = arr.indexOf(to);
+  if (i < 0) return list.slice();
+  if (after) i += 1;
+  arr.splice(i, 0, from);
+  return arr;
+}
+
+$('#rows').addEventListener('dragstart', (ev) => {
+  const grip = ev.target.closest('.grip[data-drag-kind]');
+  if (!grip) return;
+  const tr = grip.closest('tr');
+  dragState = {
+    kind: grip.dataset.dragKind,
+    group: grip.dataset.dragGroup || null,
+    name: grip.dataset.dragName,
+  };
+  ev.dataTransfer.effectAllowed = 'move';
+  ev.dataTransfer.setData('text/plain', dragState.name);
+  if (tr) {
+    ev.dataTransfer.setDragImage(tr, 24, 18);
+    tr.classList.add('dragging');
+  }
+});
+
+$('#rows').addEventListener('dragover', (ev) => {
+  const tr = dropRowFor(ev);
+  if (!tr) return;
+  ev.preventDefault();
+  ev.dataTransfer.dropEffect = 'move';
+  const after = dropAfterRow(ev, tr);
+  clearDropMarks();
+  tr.classList.add(after ? 'drop-after' : 'drop-before');
+});
+
+$('#rows').addEventListener('dragleave', (ev) => {
+  const rt = ev.relatedTarget;
+  if (!rt || !rt.closest || !rt.closest('#rows')) clearDropMarks();
+});
+
+$('#rows').addEventListener('drop', (ev) => {
+  const tr = dropRowFor(ev);
+  if (!tr || !dragState) return;
+  ev.preventDefault();
+  const st = dragState;
+  const after = dropAfterRow(ev, tr);
+  const target = tr.dataset.dropName;
+  dragState = null;
+  clearDropMarks();
+  clearDragMarks();
+  if (target === st.name) return;
+
+  if (st.kind === 'members') {
+    const group = lastGroups.find((g) => g.name === st.group);
+    if (!group) return;
+    saveOrder({
+      kind: 'members', group: st.group,
+      order: moveInList(group.members, st.name, target, after),
+    });
+  } else if (st.kind === 'groups') {
+    saveOrder({
+      kind: 'groups',
+      order: moveInList(lastGroups.map((g) => g.name), st.name, target, after),
+    });
+  } else {
+    const names = lastServices.filter((s) => !s.archived && !s.group)
+                               .map((s) => s.name);
+    saveOrder({
+      kind: 'services',
+      order: moveInList(names, st.name, target, after),
+    });
+  }
+});
+
+$('#rows').addEventListener('dragend', () => {
+  dragState = null;
+  clearDropMarks();
+  clearDragMarks();
+});
+
+async function saveOrder(payload) {
+  try {
+    const r = await call('/api/reorder', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (r.message) toast(r.message);
+  } catch (e) {
+    toast('顺序没有保存：' + e.message, true);
+  }
+  load();
+}
 
 $('#refresh').addEventListener('click', () => { load(); loadSites(); });
 
@@ -732,7 +887,10 @@ document.addEventListener('keydown', (ev) => {
 
 load();
 loadSites();
-setInterval(() => { if (!document.hidden && !currentLog) load(); }, 4000);
+// 拖拽期间不要自动刷新，否则行被重画，拖到一半就断了
+setInterval(() => {
+  if (!document.hidden && !currentLog && !dragState) load();
+}, 4000);
 </script>
 </body>
 </html>
