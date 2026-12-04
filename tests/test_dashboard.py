@@ -159,6 +159,7 @@ class DashboardTest(unittest.TestCase):
         self.assertIn("本地服务", body)
         self.assertIn("已归档", body)
         self.assertIn("data-gact", body)
+        self.assertIn("data-gtoggle", body)
         self.assertIn(self.token, body)
         self.assertNotIn("__TOKEN__", body)
 
