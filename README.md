@@ -14,6 +14,7 @@ make ui        # 启动控制台并在浏览器打开 http://127.0.0.1:8099
 - **启动 / 停止 / 重启 / 日志**：每行服务右侧的按钮。
 - **扫描新服务**：右上角。留空扫正在运行的进程和容器，填目录就扫目录；勾选后点「登记选中」。
 - **归档**：不常用的服务收到底部「已归档」，随时可以取消归档。
+- **服务组**：要一起启动才可用的服务（数据库 + 后端 + 前端）显示成「组头 + 缩进的成员」，组头能一次全部启动、停止、重启或打开入口。
 
 ## 常用命令
 
@@ -25,6 +26,8 @@ make ui        # 启动控制台并在浏览器打开 http://127.0.0.1:8099
 | 打开界面 | `lsv open <名字>` |
 | 看日志 | `lsv logs <名字>`，跟随输出加 `-f` |
 | 看某个服务的详情 | `lsv status <名字>` |
+| 建服务组 / 看组状态 | `lsv group add <组名> <服务...> --entry <入口>`、`lsv group` |
+| 整组启动 / 停止 / 重启 / 打开 | `lsv group start\|stop\|restart\|open <组名>` |
 | 体检 | `lsv doctor`：残留进程、开机自启、没登记的端口 |
 | 端口被谁占了 | `lsv port <端口>` |
 | 归档 / 取消归档 | `lsv archive <名字>`、`lsv unarchive <名字>` |
@@ -98,6 +101,27 @@ open = "/home/you/hik/local-servers/bin/dbx-open --type mysql --port {port} --na
 - 密码不写进 `services/*.toml`；`lsv` 日志里只有命令文本（变量名），没有展开后的值。
 - `--wait 20` 先等端口可连再打开，避免容器刚启动、MySQL 还没就绪。调试时加 `--print` 只输出深链、不启动 DBX（输出含密码，不要贴到共享的地方）。
 
+## 服务组
+
+一组服务要一起起来才能用（数据库 + 后端 + 前端），就把它们登记成一个组。工作台里显示成「组头 + 缩进的成员」，组头上有「全部启动 / 全部停止 / 重启 / 打开入口」，整组状态只有在全部成员都运行时才算 `running`。
+
+```bash
+lsv group add config-audit config-audit-mysql config-audit-backend config-audit-frontend \
+  --entry config-audit-frontend --desc '配置审计平台'
+lsv group                       # 看所有组和成员状态
+lsv group start config-audit    # 按成员顺序启动
+lsv group stop config-audit     # 按相反顺序停止
+lsv group restart config-audit
+lsv group open config-audit     # 启动整组再打开入口
+lsv group rm config-audit       # 删除组；服务本身不受影响
+```
+
+- `members` 的顺序就是启动顺序（停止时反过来），把数据库写在应用前面。启动整组时，会等前一个带端口的成员真正监听，再起下一个。
+- `entry` 是「打开入口」的目标；不写就取最后一个有 `url` / `open` 的成员。
+- 一个服务最多属于一个组：不同组的成员不共享，免得停 A 组把 B 组的数据库也停了。
+- 组定义在 `groups/<组名>.toml`，服务定义仍是 `services/*.toml`。手写格式见 [groups/example.toml.example](groups/example.toml.example)。
+- 开机自启仍按每个服务自己的 `autostart` / `lsv enable` 设置，不跟随组。
+
 ## 端口
 
 新服务统一从端口池取端口，池在 `config.toml` 里定义，默认是 `20000-20099`。这个范围避开了常见服务端口和 Linux 的临时端口段。
@@ -155,6 +179,7 @@ make boot             # 给所有未归档的服务都设上开机自启
 | 路径 | 内容 | 入库 |
 |---|---|---|
 | `services/*.toml` | 服务登记 | 否，只在本机 |
+| `groups/*.toml` | 服务组定义 | 否，只在本机 |
 | `logs/<名字>.log` | 服务输出 | 否 |
 | `state/<名字>.pid` | lsv 启动的进程号 | 否 |
 | `config.toml` | 端口池、doctor 忽略的端口 | 是 |

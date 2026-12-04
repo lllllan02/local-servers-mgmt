@@ -30,7 +30,10 @@ TOKEN = secrets.token_urlsafe(24)
 
 def services_payload() -> dict:
     services, errors = lsv.load_services()
+    groups, group_errors = lsv.load_groups(services)
+    errors = errors + group_errors
     ports = lsv.port_map()
+    group_of = lsv.group_name_map(groups)
     out = []
     for name in sorted(services):
         svc = services[name]
@@ -51,9 +54,29 @@ def services_payload() -> dict:
             "autostart": svc.get("autostart", False),
             "archived": svc.get("archived", False),
             "notes": svc.get("notes", ""),
+            "group": group_of.get(name),
             "systemd": lsv.uses_systemd(name),
         })
-    return {"services": out, "errors": errors, "generated": time.time()}
+    groups_out = []
+    for gname in sorted(groups):
+        group = groups[gname]
+        st = lsv.group_status(group, services, ports)
+        entry = lsv.group_entry(group, services)
+        entry_svc = services.get(entry) if entry else None
+        groups_out.append({
+            "name": gname,
+            "description": group.get("description", ""),
+            "members": list(group["members"]),
+            "entry": entry,
+            "entry_url": lsv.render_url(entry_svc) if entry_svc else None,
+            "entry_open": bool(entry_svc and entry_svc.get("open")),
+            "state": st["state"],
+            "running": st["running"],
+            "total": st["total"],
+            "states": st["states"],
+        })
+    return {"services": out, "groups": groups_out,
+            "errors": errors, "generated": time.time()}
 
 
 def sites_payload() -> dict:
@@ -105,6 +128,26 @@ def run_action(name: str, action: str) -> dict:
             raise lsv.LsvError(f"未知动作 {action}")
     message = lsv.ANSI_RE.sub("", buf.getvalue()).strip() or "done"
     return {"ok": True, "message": message}
+
+
+def run_group_action(name: str, action: str) -> dict:
+    services, _ = lsv.load_services()
+    groups, _ = lsv.load_groups(services)
+    group = lsv.get_group(groups, name)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        if action == "start":
+            res = lsv.start_group(group, services)
+        elif action == "stop":
+            res = lsv.stop_group(group, services)
+        elif action == "restart":
+            res = lsv.restart_group(group, services)
+        elif action == "open":
+            res = lsv.open_group(group, services)
+        else:  # pragma: no cover - 路由层已过滤
+            raise lsv.LsvError(f"未知组动作 {action}")
+    message = lsv.ANSI_RE.sub("", buf.getvalue()).strip() or "done"
+    return {"ok": not res["failed"], "message": message}
 
 
 def log_text(name: str, lines: int) -> str:
@@ -271,6 +314,18 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["api", "adopt"]:
             try:
                 return self._adopt()
+            except lsv.LsvError as e:
+                return self.error(400, str(e))
+            except Exception as e:  # noqa: BLE001
+                return self.error(500, f"{type(e).__name__}: {e}")
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "group":
+            if parts[3] not in {"start", "stop", "restart", "open"}:
+                return self.error(404, "not found")
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            try:
+                return self.json(200, run_group_action(parts[2], parts[3]))
             except lsv.LsvError as e:
                 return self.error(400, str(e))
             except Exception as e:  # noqa: BLE001

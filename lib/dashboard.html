@@ -78,6 +78,7 @@
   .pill.stopped { color: var(--gray); background: var(--gray-bg); }
   .pill.dead { color: var(--amber); background: var(--amber-bg); }
   .pill.conflict, .pill.missing { color: var(--red); background: var(--red-bg); }
+  .pill.partial { color: var(--amber); background: var(--amber-bg); }
   .pill .up { opacity: .7; font-variant-numeric: tabular-nums; }
 
   button {
@@ -185,6 +186,21 @@
     box-shadow: 0 6px 18px rgba(0,0,0,.10); white-space: pre-wrap;
   }
   #toast div.err { border-color: var(--red); color: var(--red); }
+  /* ---- 服务组：组头一行，成员缩进 ---- */
+  tr.ghead td {
+    background: var(--hover); padding-top: 11px; padding-bottom: 11px;
+    border-bottom: 1px solid var(--line);
+  }
+  tr.ghead .gname { font-family: var(--mono); font-size: 13px; font-weight: 600; }
+  tr.ghead .gname .sub {
+    font-family: -apple-system, sans-serif; font-weight: 400;
+    color: var(--muted); font-size: 12px; margin-top: 2px;
+  }
+  tr.member td.name { padding-left: 30px; }
+  tr.member td.name::before {
+    content: "└"; color: var(--muted); margin-right: 7px; opacity: .7;
+  }
+  tr.ghead td.actions button { margin-left: 6px; }
 </style>
 </head>
 <body>
@@ -271,6 +287,7 @@ const safeUrl = (u) => {
 
 let currentLog = null;
 let lastServices = [];
+let lastGroups = [];
 
 function toast(msg, isErr) {
   const el = document.createElement('div');
@@ -296,7 +313,7 @@ function pill(s) {
   return `<span class="pill ${esc(s.state)}"><i></i>${esc(s.state)}${up}</span>`;
 }
 
-function row(s) {
+function row(s, grouped = false) {
   const href = safeUrl(s.url);
   // 所有服务统一一个入口：「打开」。
   // Web 服务 = 浏览器开地址，桌面应用 = 启动/置前窗口。
@@ -319,13 +336,44 @@ function row(s) {
   actions.push(s.archived
     ? `<button class="ghost" data-act="unarchive" data-name="${esc(s.name)}">取消归档</button>`
     : `<button class="ghost" data-act="archive" data-name="${esc(s.name)}">归档</button>`);
-  const tag = s.archived ? '<span class="tag">已归档</span>' : '';
-  return `<tr>
+  const tag = (s.archived ? '<span class="tag">已归档</span>' : '')
+    + (!grouped && s.group ? `<span class="tag">组 ${esc(s.group)}</span>` : '');
+  return `<tr${grouped ? ' class="member"' : ''}>
     <td class="name">${esc(s.name)}${tag}${s.description ? `<div class="sub">${esc(s.description)}</div>` : ''}</td>
     <td>${pill(s)}</td>
     <td class="num">${port}</td>
     <td class="num">${s.pid ?? '<span class="dim">–</span>'}</td>
     <td class="where" title="${esc(s.dir || '')}">${esc(s.dir || '–')}</td>
+    <td class="actions">${actions.join('')}</td>
+  </tr>`;
+}
+
+// 组头：一行显示整组状态和组级按钮，成员行缩进列在下面。
+function groupHead(g) {
+  const href = safeUrl(g.entry_url);
+  const canOpen = Boolean(href || g.entry_open);
+  const label = g.state === 'running' ? `全部运行 ${g.running}/${g.total}`
+    : g.state === 'partial' ? `${g.running}/${g.total} 运行`
+    : '全部停止';
+  const pill = `<span class="pill ${esc(g.state)}"><i></i>${esc(label)}</span>`;
+  const actions = [];
+  if (canOpen) {
+    actions.push(`<button data-gopen="${esc(g.name)}" title="先启动整组，再打开入口">打开入口</button>`);
+  }
+  if (g.running < g.total) {
+    actions.push(`<button data-gact="start" data-group="${esc(g.name)}">全部启动</button>`);
+  }
+  if (g.running > 0) {
+    actions.push(`<button data-gact="stop" data-group="${esc(g.name)}">全部停止</button>`);
+  }
+  actions.push(`<button class="ghost" data-gact="restart" data-group="${esc(g.name)}">重启</button>`);
+  const entryText = g.entry_url || (g.entry ? `入口 ${g.entry}` : '没有可打开的入口');
+  return `<tr class="ghead">
+    <td class="gname">${esc(g.name)}${g.description ? `<div class="sub">${esc(g.description)}</div>` : ''}</td>
+    <td>${pill}</td>
+    <td class="num dim">–</td>
+    <td class="num dim">–</td>
+    <td class="where" title="${esc(entryText)}">${esc(entryText)}</td>
     <td class="actions">${actions.join('')}</td>
   </tr>`;
 }
@@ -341,19 +389,40 @@ async function load() {
   }
   const all = data.services;
   lastServices = all;
+  const groups = data.groups || [];
+  lastGroups = groups;
   const list = all.filter((s) => !s.archived);
   const archived = all.filter((s) => s.archived);
   const running = all.filter((s) => s.state === 'running').length;
   $('#summary').textContent = `${list.length} 个服务 · ${running} 个运行中`
+    + (groups.length ? ` · ${groups.length} 个组` : '')
     + (archived.length ? ` · ${archived.length} 个已归档` : '');
   $('#notice').textContent = data.errors.length
     ? '注册表有问题：\n' + data.errors.join('\n') : '';
   $('#empty').hidden = all.length > 0;
   $('#tbl').hidden = list.length === 0;
-  $('#rows').innerHTML = list.map(row).join('');
+
+  // 组头 + 成员行；剩下的服务平铺在后面
+  const used = new Set();
+  const rows = [];
+  for (const g of groups) {
+    const members = g.members
+      .map((n) => list.find((s) => s.name === n))
+      .filter(Boolean);
+    if (!members.length) continue;
+    rows.push(groupHead(g));
+    for (const s of members) {
+      rows.push(row(s, true));
+      used.add(s.name);
+    }
+  }
+  for (const s of list) {
+    if (!used.has(s.name)) rows.push(row(s));
+  }
+  $('#rows').innerHTML = rows.join('');
   $('#archivedWrap').hidden = archived.length === 0;
   $('#archivedCount').textContent = archived.length;
-  $('#archivedRows').innerHTML = archived.map(row).join('');
+  $('#archivedRows').innerHTML = archived.map((s) => row(s)).join('');
 }
 
 async function loadSites() {
@@ -431,6 +500,67 @@ async function waitRunning(name, timeout = 15000) {
   return false;
 }
 
+// 组级动作：后端按成员顺序启动、逆序停止。
+async function groupAct(name, action, btn) {
+  btn.disabled = true;
+  try {
+    const r = await call(`/api/group/${encodeURIComponent(name)}/${action}`,
+                         { method: 'POST' });
+    toast(r.message || `${name}: ${action} 完成`, !r.ok);
+  } catch (e) {
+    toast(e.message.startsWith(name) ? e.message : `${name}: ${e.message}`, true);
+  } finally {
+    btn.disabled = false;
+    load();
+  }
+}
+
+// 组入口是 Web 页：先启动整组，再用占位窗口导航过去；
+// 桌面应用没有 url，交给后端的 group/open 动作。
+async function groupOpen(name, btn) {
+  const g = lastGroups.find((x) => x.name === name);
+  const href = safeUrl(g && g.entry_url);
+  if (!href) return groupAct(name, 'open', btn);
+  if (g && g.state === 'running') {
+    window.open(href, '_blank', 'noopener');
+    return;
+  }
+  btn.disabled = true;
+  const win = window.open('', '_blank');
+  try {
+    const r = await call(`/api/group/${encodeURIComponent(name)}/start`,
+                         { method: 'POST' });
+    if (!r.ok) toast(r.message || `${name}: 有成员没能启动`, true);
+    if (await waitGroupRunning(name)) {
+      if (win) win.location.replace(href);
+      else window.open(href, '_blank', 'noopener');
+      toast(`${name}: 已启动并打开`);
+    } else {
+      if (win) win.close();
+      toast(`${name}: 已启动，但还没全部就绪，稍后再点「打开入口」`, true);
+    }
+  } catch (e) {
+    if (win) win.close();
+    toast(e.message.startsWith(name) ? e.message : `${name}: ${e.message}`, true);
+  } finally {
+    btn.disabled = false;
+    load();
+  }
+}
+
+async function waitGroupRunning(name, timeout = 60000) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeout) {
+    try {
+      const data = await call('/api/services');
+      const g = (data.groups || []).find((x) => x.name === name);
+      if (g && g.state === 'running') return true;
+    } catch { /* 继续等 */ }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return false;
+}
+
 async function openLogs(name) {  currentLog = name;
   $('#logTitle').textContent = `${name} · 日志`;
   $('#logBody').textContent = '读取中…';
@@ -464,6 +594,8 @@ function bindRows(sel) {
     if (!btn) return;
     if (btn.dataset.logs) return void openLogs(btn.dataset.logs);
     if (btn.dataset.open) return void openService(btn.dataset.open, btn);
+    if (btn.dataset.gopen) return void groupOpen(btn.dataset.gopen, btn);
+    if (btn.dataset.gact) return void groupAct(btn.dataset.group, btn.dataset.gact, btn);
     if (btn.dataset.act) return void act(btn.dataset.name, btn.dataset.act, btn);
   });
 }

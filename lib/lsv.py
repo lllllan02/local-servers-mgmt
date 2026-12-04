@@ -22,6 +22,7 @@ from pathlib import Path
 DEFAULT_ROOT = Path(__file__).resolve().parent.parent
 ROOT = Path(os.environ.get("LSV_ROOT") or DEFAULT_ROOT)
 SERVICES_DIR = ROOT / "services"
+GROUPS_DIR = ROOT / "groups"
 LOGS_DIR = ROOT / "logs"
 STATE_DIR = ROOT / "state"
 UNIT_DIR = Path(
@@ -73,7 +74,7 @@ def visible_len(text: str) -> int:
 
 
 def ensure_dirs() -> None:
-    for d in (SERVICES_DIR, LOGS_DIR, STATE_DIR):
+    for d in (SERVICES_DIR, GROUPS_DIR, LOGS_DIR, STATE_DIR):
         d.mkdir(parents=True, exist_ok=True)
 
 
@@ -188,6 +189,91 @@ def save_service(svc: dict, **changes) -> None:
 def registered_ports(services: dict) -> dict[int, str]:
     """{端口: 服务名}，只含设了端口的服务。"""
     return {s["port"]: n for n, s in services.items() if s.get("port")}
+
+
+# ---------------------------------------------------------------- 服务组
+#
+# 组是「要用就得一起起来」的一组服务。定义在 groups/<组名>.toml，
+# members 的顺序就是启动顺序（停止时反过来），所以数据库可以排在应用前面。
+# 一个服务最多属于一个组，避免「停 A 组把 B 组的数据库也停了」。
+
+def load_groups(services: dict):
+    """返回 (groups, errors)。坏掉的组不影响其它组加载。"""
+    groups: dict[str, dict] = {}
+    errors: list[str] = []
+    if not GROUPS_DIR.is_dir():
+        return groups, errors
+    for path in sorted(GROUPS_DIR.glob("*.toml")):
+        try:
+            with path.open("rb") as f:
+                data = tomllib.load(f)
+        except Exception as e:  # noqa: BLE001 - 用户手写文件，报清楚就行
+            errors.append(f"{path.name}: TOML 解析失败 — {e}")
+            continue
+
+        name = str(data.get("name") or path.stem)
+        members = data.get("members")
+        if (not isinstance(members, list) or not members
+                or not all(isinstance(m, str) and m for m in members)):
+            errors.append(f"{path.name}: members 必须是非空的服务名列表")
+            continue
+        if len(set(members)) != len(members):
+            errors.append(f"{path.name}: members 里有重复的服务")
+            continue
+
+        unknown = [m for m in members if m not in services]
+        if unknown:
+            errors.append(f"{path.name}: 成员没有登记：{', '.join(unknown)}")
+            continue
+        if name in groups:
+            errors.append(f"{path.name}: 组名 {name!r} 与 {groups[name]['_path']} 重复")
+            continue
+
+        shared = [(other_name, m) for other_name, other in groups.items()
+                  for m in members if m in other["members"]]
+        if shared:
+            other_name, member = shared[0]
+            errors.append(
+                f"{path.name}: 服务 {member!r} 已经属于组 {other_name!r}，"
+                "一个服务最多只能属于一个组"
+            )
+            continue
+
+        entry = data.get("entry")
+        if entry is not None and entry not in members:
+            errors.append(f"{path.name}: entry {entry!r} 不在 members 里")
+            continue
+
+        data.setdefault("description", "")
+        data["name"] = name
+        data["members"] = members
+        data["_path"] = str(path)
+        groups[name] = data
+    return groups, errors
+
+
+def get_group(groups: dict, name: str) -> dict:
+    try:
+        return groups[name]
+    except KeyError:
+        known = ", ".join(sorted(groups)) or "（无）"
+        raise LsvError(f"没有登记名为 {name!r} 的服务组。已登记：{known}")
+
+
+def group_name_map(groups: dict) -> dict[str, str]:
+    """{服务名: 组名}，给列表和详情补上所属组。"""
+    return {m: gname for gname, g in groups.items() for m in g["members"]}
+
+
+def group_entry(group: dict, services: dict) -> str | None:
+    """组的入口服务：显式 entry，否则取最后一个有界面的成员。"""
+    if group.get("entry"):
+        return group["entry"]
+    for member in reversed(group["members"]):
+        svc = services.get(member) or {}
+        if svc.get("url") or svc.get("open"):
+            return member
+    return None
 
 
 def load_config() -> dict:
@@ -717,10 +803,123 @@ def open_service(svc: dict, services: dict | None = None) -> bool:
     return started
 
 
+# ---------------------------------------------------------------- 组动作
+
+def group_status(group: dict, services: dict, ports: dict | None = None) -> dict:
+    """整组状态：全员运行才算 running，部分运行是 partial。"""
+    ports = port_map() if ports is None else ports
+    states = {
+        m: service_status(services[m], ports, services)["state"]
+        for m in group["members"]
+    }
+    running = [m for m, s in states.items() if s == "running"]
+    if not running:
+        state = "stopped"
+    elif len(running) == len(group["members"]):
+        state = "running"
+    else:
+        state = "partial"
+    return {
+        "state": state,
+        "running": len(running),
+        "total": len(group["members"]),
+        "states": states,
+    }
+
+
+def group_state_cell(st: dict) -> str:
+    if st["state"] == "partial":
+        return warn(f"partial {st['running']}/{st['total']}")
+    suffix = f" {st['running']}/{st['total']}" if st["state"] == "running" else ""
+    return STATE_LABEL[st["state"]](suffix)
+
+
+def wait_listening(port: int, timeout: float) -> bool:
+    """等端口开始监听。组的启动顺序靠它：数据库先就绪，应用再起。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if port in port_map():
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def start_group(group: dict, services: dict, *, wait: bool = True) -> dict:
+    """按 members 的顺序逐个启动，已经在跑的跳过。
+
+    等待每个带端口的成员真正监听，再启动下一个，避免应用比数据库先起来。
+    """
+    started, skipped, failed = [], [], []
+    for member in group["members"]:
+        svc = services[member]
+        st = service_status(svc, registry=services)
+        if st["state"] == "running":
+            print(dim(f"{member} 已在运行"))
+            skipped.append(member)
+            continue
+        try:
+            start_service(svc, services)
+        except LsvError as e:
+            print(bad(f"{member}: {e}"))
+            failed.append(member)
+            continue
+        started.append(member)
+        port = svc.get("port")
+        if wait and port and not wait_listening(port, 30.0):
+            print(warn(f"  {member}: 端口 {port} 还没就绪，继续启动后面的成员"))
+    return {"started": started, "skipped": skipped, "failed": failed}
+
+
+def stop_group(group: dict, services: dict) -> dict:
+    """按启动的逆序停止，先停应用再停数据库。"""
+    stopped, skipped, failed = [], [], []
+    for member in reversed(group["members"]):
+        svc = services[member]
+        if service_status(svc, registry=services)["state"] != "running":
+            skipped.append(member)
+            continue
+        try:
+            stop_service(svc, services=services, quiet=True)
+        except LsvError as e:
+            print(bad(f"{member}: {e}"))
+            failed.append(member)
+            continue
+        stopped.append(member)
+    if not stopped and not failed:
+        print(dim(f"{group['name']} 的成员都没在运行"))
+    return {"stopped": stopped, "skipped": skipped, "failed": failed}
+
+
+def restart_group(group: dict, services: dict) -> dict:
+    stop_group(group, services)
+    time.sleep(0.4)
+    return start_group(group, services)
+
+
+def open_group(group: dict, services: dict) -> dict:
+    """先把整组拉起来，再打开入口服务。"""
+    entry = group_entry(group, services)
+    if not entry:
+        raise LsvError(
+            f"组 {group['name']!r} 没有可打开的入口："
+            "给成员配 url / open，或在组定义里设 entry"
+        )
+    res = start_group(group, services)
+    svc = services[entry]
+    if service_status(svc, registry=services)["state"] != "running":
+        raise LsvError(f"入口 {entry} 没有启动成功，未打开")
+    if svc.get("port") and not wait_listening(svc["port"], 10.0):
+        print(warn(f"  入口 {entry} 的端口还没就绪，仍尝试打开"))
+    open_service(svc, services)
+    return res
+
+
 # ---------------------------------------------------------------- 输出
 
-def print_table(services: dict, ports: dict, *, show_archived: bool = False) -> int:
+def print_table(services: dict, ports: dict, *, show_archived: bool = False,
+                groups: dict | None = None) -> int:
     """打印状态表，返回其中在运行的服务数。"""
+    group_of = group_name_map(groups or {})
     rows = []
     running = 0
     for name in sorted(services):
@@ -730,15 +929,19 @@ def print_table(services: dict, ports: dict, *, show_archived: bool = False) -> 
         st = service_status(svc, ports, services)
         running += st["state"] == "running"
         label = name + (dim("（归档）") if svc.get("archived") else "")
-        rows.append([
-            label,
+        row = [label]
+        if groups:
+            row.append(group_of.get(name) or "-")
+        row += [
             state_cell(st),
             str(svc.get("port") or "-"),
             str(st.get("pid") or "-"),
             st.get("via") or "-",
             str(svc.get("dir") or svc.get("container") or "-"),
-        ])
-    headers = ["NAME", "STATE", "PORT", "PID", "VIA", "WHERE"]
+        ]
+        rows.append(row)
+    headers = ["NAME"] + (["GROUP"] if groups else []) + [
+        "STATE", "PORT", "PID", "VIA", "WHERE"]
     widths = [len(h) for h in headers]
     for row in rows:
         for i, cell in enumerate(row):
@@ -817,19 +1020,24 @@ def cmd_list(args, services) -> int:
     if not services:
         print("还没有登记任何服务。用 `lsv add <名字> --dir <目录> --cmd '<命令>' --port <端口>` 添加。")
         return 0
+    groups, group_errors = load_groups(services)
     ports = port_map()
+    group_of = group_name_map(groups)
     if args.json:
         out = {}
         for name, svc in sorted(services.items()):
             st = service_status(svc, ports, services)
             row = {k: v for k, v in svc.items() if not k.startswith("_")}
             row["url"] = render_url(svc)
+            row["group"] = group_of.get(name)
             row.update({"state": st["state"], "via": st.get("via"),
                         "pid": st.get("pid")})
             out[name] = row
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
-    running = print_table(services, ports, show_archived=args.all)
+    running = print_table(services, ports, show_archived=args.all, groups=groups)
+    for e in group_errors:
+        print(bad(f"服务组错误: {e}"), file=sys.stderr)
     archived = [n for n, s in services.items() if s.get("archived")]
     shown = len(services) if args.all else len(services) - len(archived)
     if shown == 0:
@@ -838,11 +1046,14 @@ def cmd_list(args, services) -> int:
     tail = ""
     if archived and not args.all:
         tail = f"；另有 {len(archived)} 个已归档，`--all` 查看"
-    print(dim(f"\n{shown} 个服务，{running} 个在运行{tail}"))
+    group_tail = f"；{len(groups)} 个服务组，`lsv group` 查看" if groups else ""
+    print(dim(f"\n{shown} 个服务，{running} 个在运行{tail}{group_tail}"))
     return 0
 
 
 def cmd_status(args, services) -> int:
+    groups, _ = load_groups(services)
+    group_of = group_name_map(groups)
     ports = port_map()
     names = [args.name] if args.name else sorted(services)
     if not names:
@@ -852,6 +1063,8 @@ def cmd_status(args, services) -> int:
         svc = get_service(services, name)
         st = service_status(svc, ports, services)
         print(bold(name) + "  " + state_cell(st))
+        if group_of.get(name):
+            print(f"  {'组':4} {group_of[name]}")
         for label, key in (("说明", "description"), ("类型", "kind"),
                            ("目录", "dir"), ("容器", "container"),
                            ("命令", "cmd"), ("端口", "port"), ("地址", "url"),
@@ -1195,6 +1408,143 @@ def cmd_unarchive(args, services) -> int:
     for name in args.names:
         set_archived(get_service(services, name), False)
     return 0
+
+
+# ---------------------------------------------------------------- 子命令：组
+
+GROUP_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def render_group_toml(group: dict) -> str:
+    fields = {
+        "name": group["name"],
+        "description": group.get("description") or None,
+        "members": group["members"],
+        "entry": group.get("entry") or None,
+    }
+    return render_toml(fields)
+
+
+def save_group(group: dict) -> Path:
+    ensure_dirs()
+    path = GROUPS_DIR / f"{group['name']}.toml"
+    path.write_text(render_group_toml(group))
+    return path
+
+
+def print_groups(groups: dict, services: dict) -> int:
+    if not groups:
+        print("还没有服务组。用 `lsv group add <组名> <服务1> <服务2> ...` 创建。")
+        return 0
+    ports = port_map()
+    width = max(len(n) for n in services) if services else 8
+    for gname in sorted(groups):
+        group = groups[gname]
+        st = group_status(group, services, ports)
+        entry = group_entry(group, services)
+        desc = group.get("description") or ""
+        print(f"{bold(gname)}  {group_state_cell(st)}"
+              + (f"  {dim(desc)}" if desc else ""))
+        for member in group["members"]:
+            mst = service_status(services[member], ports, services)
+            mark = "  ← 入口" if member == entry else ""
+            print(f"  {member:<{width}}  {state_cell(mst)}{dim(mark)}")
+        if not entry:
+            print(dim("  （没有可打开的入口）"))
+    return 0
+
+
+def cmd_group(args, services) -> int:
+    groups, errors = load_groups(services)
+    action = getattr(args, "group_action", None) or "list"
+
+    if action == "list":
+        for e in errors:
+            print(bad(f"服务组错误: {e}"), file=sys.stderr)
+        return print_groups(groups, services)
+
+    if action == "add":
+        name = args.name
+        if not GROUP_NAME_RE.fullmatch(name):
+            raise LsvError("组名只能用字母、数字、点、下划线、短横线")
+        if name in groups:
+            raise LsvError(f"服务组 {name!r} 已存在：{groups[name]['_path']}")
+        members = []
+        for m in args.members:
+            if m not in services:
+                get_service(services, m)  # 抛统一的「未登记」错误
+            if m in members:
+                raise LsvError(f"成员 {m!r} 重复")
+            members.append(m)
+        owner = group_name_map(groups)
+        for m in members:
+            if m in owner:
+                raise LsvError(f"服务 {m!r} 已经属于组 {owner[m]!r}，一个服务只能属于一个组")
+        if args.entry and args.entry not in members:
+            raise LsvError(f"--entry {args.entry!r} 必须在成员里")
+        group = {
+            "name": name,
+            "description": args.desc or "",
+            "members": members,
+            "entry": args.entry or None,
+        }
+        path = save_group(group)
+        print(f"{ok('added')} {name} → {path.relative_to(ROOT)}")
+        print(dim("  启动顺序就是成员顺序；停止时反过来。"))
+        return 0
+
+    if action == "rm":
+        for name in args.names:
+            group = get_group(groups, name)
+            Path(group["_path"]).unlink()
+            print(f"{ok('removed')} {name}（服务本身不受影响）")
+        return 0
+
+    if action == "edit":
+        group = get_group(groups, name=args.name)
+        editor = os.environ.get("EDITOR") or shutil.which("nano") or shutil.which("vim")
+        if not editor:
+            raise LsvError(f"没有设置 $EDITOR，文件在 {group['_path']}")
+        os.execvp(editor, [editor, group["_path"]])
+        return 0
+
+    # start / stop / restart / open
+    for e in errors:
+        print(bad(f"服务组错误: {e}"), file=sys.stderr)
+    if errors:
+        raise LsvError("服务组定义有错误，先修复再操作")
+    group = get_group(groups, args.name)
+    if action == "start":
+        res = start_group(group, services)
+        print(_group_summary(group, res))
+        return 1 if res["failed"] else 0
+    if action == "stop":
+        res = stop_group(group, services)
+        print(_group_summary(group, res))
+        return 1 if res["failed"] else 0
+    if action == "restart":
+        res = restart_group(group, services)
+        print(_group_summary(group, res))
+        return 1 if res["failed"] else 0
+    if action == "open":
+        res = open_group(group, services)
+        print(_group_summary(group, res))
+        return 1 if res["failed"] else 0
+    raise LsvError(f"未知的组操作 {action}")
+
+
+def _group_summary(group: dict, res: dict) -> str:
+    """一行收尾：启动/停止成功几个、失败几个。"""
+    parts = []
+    for key, verb in (("started", "启动"), ("stopped", "停止"),
+                      ("skipped", "跳过")):
+        if res.get(key):
+            parts.append(f"{verb} {len(res[key])} 个")
+    if res.get("failed"):
+        parts.append(bad(f"失败 {len(res['failed'])} 个："
+                         + ", ".join(res["failed"])))
+    tail = "，".join(parts) or "没有变化"
+    return dim(f"{group['name']}: {tail}")
 
 
 def cmd_serve(args, services) -> int:
@@ -1595,6 +1945,39 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("names", nargs="+", metavar="SERVICE")
         sp.set_defaults(func=fn)
 
+    sp = sub.add_parser("group", help="服务组：一起启动 / 停止 / 打开")
+    gp = sp.add_subparsers(dest="group_action")
+
+    gsp = gp.add_parser("list", help="列出服务组和成员状态（默认）")
+    gsp.set_defaults(func=cmd_group)
+
+    gsp = gp.add_parser("add", help="创建服务组；成员顺序就是启动顺序")
+    gsp.add_argument("name")
+    gsp.add_argument("members", nargs="+", metavar="SERVICE")
+    gsp.add_argument("--desc", default="")
+    gsp.add_argument("--entry", help="入口服务（不给则取最后一个有界面的成员）")
+    gsp.set_defaults(func=cmd_group)
+
+    gsp = gp.add_parser("rm", help="删除服务组（服务本身不受影响）")
+    gsp.add_argument("names", nargs="+", metavar="GROUP")
+    gsp.set_defaults(func=cmd_group)
+
+    gsp = gp.add_parser("edit", help="编辑组定义文件")
+    gsp.add_argument("name")
+    gsp.set_defaults(func=cmd_group)
+
+    for action, help_text in (
+        ("start", "按成员顺序启动整组"),
+        ("stop", "按逆序停止整组"),
+        ("restart", "整组重启"),
+        ("open", "启动整组并打开入口"),
+    ):
+        gsp = gp.add_parser(action, help=help_text)
+        gsp.add_argument("name", metavar="GROUP")
+        gsp.set_defaults(func=cmd_group)
+
+    sp.set_defaults(func=cmd_group, group_action="list")
+
     sp = sub.add_parser("doctor", help="体检：残留状态、开机自启、未登记端口")
     sp.set_defaults(func=cmd_doctor)
 
@@ -1636,7 +2019,14 @@ def main(argv=None) -> int:
     services, errors = load_services()
     for e in errors:
         print(bad(f"注册表错误: {e}"), file=sys.stderr)
-    if errors and getattr(args, "command", None) in ("start", "restart"):
+    if errors and (
+        getattr(args, "command", None) in ("start", "restart")
+        or (
+            getattr(args, "command", None) == "group"
+            and getattr(args, "group_action", None)
+            in ("start", "stop", "restart", "open")
+        )
+    ):
         return 2
     try:
         return args.func(args, services)

@@ -80,6 +80,13 @@ class DashboardTest(unittest.TestCase):
             env=env, check=True, capture_output=True,
         )
 
+        # 一个服务组：worker 先起、demo 后起，入口是 demo
+        (cls.tmp / "groups").mkdir(exist_ok=True)
+        (cls.tmp / "groups" / "pair.toml").write_text(
+            'name = "pair"\ndescription = "测试组"\n'
+            'members = ["worker", "demo"]\nentry = "demo"\n'
+        )
+
         (cls.tmp / "sites.toml").write_text(
             '[[site]]\nname = "内网 Wiki"\nurl = "https://wiki.example.com"\n'
             '[[site]]\nname = "坏链接"\nurl = "javascript:alert(1)"\n'
@@ -151,6 +158,7 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(r.headers["Content-Type"], "text/html; charset=utf-8")
         self.assertIn("本地服务", body)
         self.assertIn("已归档", body)
+        self.assertIn("data-gact", body)
         self.assertIn(self.token, body)
         self.assertNotIn("__TOKEN__", body)
 
@@ -492,6 +500,79 @@ class DashboardTest(unittest.TestCase):
         svcs = json.loads(self.get("/api/services").read())["services"]
         moved = next(s for s in svcs if s["name"] == "moved-scan")
         self.assertEqual(moved["dir"], str(proj.resolve()))
+
+    # ------------------------------------------------------------ 服务组
+    def test_group_payload(self):
+        data = json.loads(self.get("/api/services").read())
+        group = next(g for g in data["groups"] if g["name"] == "pair")
+        self.assertEqual(group["description"], "测试组")
+        self.assertEqual(group["members"], ["worker", "demo"])
+        self.assertEqual(group["entry"], "demo")
+        self.assertEqual(group["entry_url"], f"http://127.0.0.1:{self.svc_port}")
+        self.assertEqual(group["total"], 2)
+        self.assertIn(group["state"], {"running", "partial", "stopped"})
+        self.assertEqual(set(group["states"]), {"worker", "demo"})
+        # 成员服务带上所属组，前端据此归到组头下面
+        demo = next(s for s in data["services"] if s["name"] == "demo")
+        self.assertEqual(demo["group"], "pair")
+        desk = next(s for s in data["services"] if s["name"] == "desk")
+        self.assertIsNone(desk["group"])
+
+    def test_group_start_stop(self):
+        for name in ("demo", "worker"):
+            self.post(f"/api/{name}/stop", token=self.token)
+            self.assertTrue(self._wait_state("stopped", name=name))
+
+        r = self.post("/api/group/pair/start", token=self.token)
+        body = json.loads(r.read())
+        self.assertTrue(body["ok"])
+        self.assertIn("started", body["message"])
+        self.assertTrue(self._wait_state("running", name="demo"))
+        self.assertTrue(self._wait_state("running", name="worker"))
+
+        group = next(g for g in json.loads(self.get("/api/services").read())["groups"]
+                     if g["name"] == "pair")
+        self.assertEqual(group["state"], "running")
+        self.assertEqual(group["running"], 2)
+
+        r = self.post("/api/group/pair/start", token=self.token)
+        self.assertIn("已在运行", json.loads(r.read())["message"])
+
+        r = self.post("/api/group/pair/stop", token=self.token)
+        self.assertIn("stopped", json.loads(r.read())["message"])
+        self.assertTrue(self._wait_state("stopped", name="demo"))
+        self.assertTrue(self._wait_state("stopped", name="worker"))
+
+    def test_group_open_starts_all_and_opens_entry(self):
+        for name in ("demo", "worker"):
+            self.post(f"/api/{name}/stop", token=self.token)
+            self.assertTrue(self._wait_state("stopped", name=name))
+
+        r = self.post("/api/group/pair/open", token=self.token)
+        body = json.loads(r.read())
+        self.assertTrue(body["ok"])
+        self.assertIn("started", body["message"])
+        self.assertIn("opened", body["message"])
+        self.assertTrue(self._wait_state("running", name="worker"))
+        self.assertTrue(self._wait_state("running", name="demo"))
+
+        deadline = time.time() + 10
+        log = ""
+        while time.time() < deadline:
+            log = self.get("/api/demo/logs?n=50",
+                           headers={"X-LSV-Token": self.token}).read().decode()
+            if f"http://127.0.0.1:{self.svc_port}" in log:
+                break
+            time.sleep(0.1)
+        self.assertIn(f"http://127.0.0.1:{self.svc_port}", log)
+
+        self.post("/api/group/pair/stop", token=self.token)
+
+    def test_group_unknown_400(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post("/api/group/nosuch/start", token=self.token)
+        self.assertEqual(ctx.exception.code, 400)
+        self.assertIn("没有登记", json.loads(ctx.exception.read())["error"])
 
     # ------------------------------------------------------------ 辅助
     def post_json(self, path, payload, token=None):

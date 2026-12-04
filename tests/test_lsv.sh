@@ -66,6 +66,7 @@ cleanup() {
   lsv stop demo >/dev/null 2>&1 || true
   lsv stop demo2 >/dev/null 2>&1 || true
   lsv stop desk >/dev/null 2>&1 || true
+  lsv stop ga gb >/dev/null 2>&1 || true
   rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -284,6 +285,40 @@ check_out "端口原样带入" "port=20005" \
   "$DBX_OPEN" --print --type mysql --port 20005 --env-file "$DBXENV"
 check_fail "凭据文件不存在时报错" \
   "$DBX_OPEN" --print --port 20005 --env-file "$TMP/no-such.env"
+
+# ---------------------------------------------------------------- 16. 服务组
+CURRENT="服务组"
+lsv add ga --dir "$TMP/www" --cmd "sleep 300" >/dev/null 2>&1
+lsv add gb --dir "$TMP/www" --cmd "sleep 300" >/dev/null 2>&1
+check "group add 成功" lsv group add pair ga gb --desc "测试组"
+check_out "组文件记录成员顺序" 'members = ["ga", "gb"]' \
+  grep -F 'members = ["ga", "gb"]' "$TMP/groups/pair.toml"
+check_out "组文件记录描述" 'description = "测试组"' \
+  grep -F 'description = "测试组"' "$TMP/groups/pair.toml"
+check_out "group list 显示组描述" "测试组" lsv group list
+check_out "group list 列出成员" "ga" lsv group list
+check "group start 启动整组" lsv group start pair
+check_out "ga 在运行" "running" lsv status ga
+check_out "gb 在运行" "running" lsv status gb
+check_out "重复 group start 幂等" "已在运行" lsv group start pair
+check_out "list 显示所属组" "pair" lsv list
+check "group stop 停止整组" lsv group stop pair
+check_out "ga 已停止" "stopped" lsv status ga
+check_out "gb 已停止" "stopped" lsv status gb
+check "group restart 整组重启" lsv group restart pair
+check_out "重启后在运行" "running" lsv status ga
+lsv group stop pair >/dev/null 2>&1
+check_fail "未知组操作失败" lsv group start nosuch
+check_out "未知组有提示" "没有登记名为" lsv group start nosuch
+check_fail "未知成员不能建组" lsv group add bad ga nosuch
+check_fail "组名重复" lsv group add pair ga gb
+check_fail "成员重复" lsv group add dup ga ga
+check_fail "成员只能属于一个组" lsv group add other gb
+check_fail "entry 必须在成员里" lsv group add e1 ga gb --entry nosuch
+check "group rm 成功" lsv group rm pair
+check "组文件已删除" test ! -f "$TMP/groups/pair.toml"
+check_out "删除组不影响服务" "ga" lsv status ga
+rm -f "$TMP/services/ga.toml" "$TMP/services/gb.toml"
 
 # ---------------------------------------------------------------- 结果
 echo

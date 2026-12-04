@@ -3,6 +3,10 @@
 services/*
 !services/example.toml.example
 
+# 服务组：和 services 一样只存在本机，模板见 groups/example.toml.example
+groups/*
+!groups/example.toml.example
+
 # 常用网站链接：只存在本机，模板见 sites.example.toml
 sites.toml
 
