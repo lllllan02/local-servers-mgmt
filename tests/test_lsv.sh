@@ -331,6 +331,57 @@ check "组文件已删除" test ! -f "$TMP/groups/pair.toml"
 check_out "删除组不影响服务" "ga" lsv status ga
 rm -f "$TMP/services/ga.toml" "$TMP/services/gb.toml" "$TMP/services/gc.toml"
 
+# ---------------------------------------------------------------- 17. 状态批量查询
+CURRENT="状态批量查询"
+FAKEBIN="$TMP/fakebin"
+mkdir -p "$FAKEBIN"
+DOCKER_CALLS="$TMP/docker.calls"
+cat > "$FAKEBIN/docker" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$DOCKER_CALLS"
+case "$1" in
+  inspect) printf '/fake-docker true\n' ;;
+  compose)
+    printf '%s\n' '{"Service":"web","State":"running","ID":"abcdef123456"}'
+    printf '%s\n' '{"Service":"api","State":"exited","ID":"fedcba654321"}'
+    ;;
+esac
+EOF
+chmod +x "$FAKEBIN/docker"
+printf 'services: {}\n' > "$TMP/compose.yaml"
+cat > "$TMP/services/fake-docker.toml" <<'EOF'
+name = "fake-docker"
+description = "假 docker 容器"
+kind = "docker"
+container = "fake-docker"
+EOF
+for spec in "fake-compose-web web" "fake-compose-api api"; do
+  set -- $spec
+  cat > "$TMP/services/$1.toml" <<EOF
+name = "$1"
+description = "假 compose 服务"
+kind = "compose"
+dir = "$TMP/www"
+file = "$TMP/compose.yaml"
+service = "$2"
+EOF
+done
+OLD_PATH="$PATH"
+export PATH="$FAKEBIN:$PATH"
+export DOCKER_CALLS
+lsv list > "$TMP/list.out" 2>&1
+check_out "docker 服务状态" "fake-docker" cat "$TMP/list.out"
+check_out "compose 运行中" "running" cat "$TMP/list.out"
+check_out "compose 已停止" "stopped" cat "$TMP/list.out"
+check "compose 文件只查一次" bash -c \
+  "test \$(grep -c '^compose -f' '$DOCKER_CALLS') -eq 1"
+check "docker inspect 只查一次" bash -c \
+  "test \$(grep -c '^inspect ' '$DOCKER_CALLS') -eq 1"
+export PATH="$OLD_PATH"
+unset DOCKER_CALLS
+rm -f "$TMP/services/fake-docker.toml" "$TMP/services/fake-compose-web.toml" \
+      "$TMP/services/fake-compose-api.toml"
+
 # ---------------------------------------------------------------- 结果
 echo
 echo "passed: $PASS  failed: $FAIL"

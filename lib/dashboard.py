@@ -33,11 +33,12 @@ def services_payload() -> dict:
     groups, group_errors = lsv.load_groups(services)
     errors = errors + group_errors
     ports = lsv.port_map()
+    status_of = lsv.status_resolver(services, ports)
     group_of = lsv.group_name_map(groups)
     out = []
     for name in sorted(services, key=lambda n: lsv.service_sort_key(n, services[n])):
         svc = services[name]
-        st = lsv.service_status(svc, ports, services)
+        st = status_of(name)
         out.append({
             "name": name,
             "description": svc.get("description", ""),
@@ -61,7 +62,7 @@ def services_payload() -> dict:
     groups_out = []
     for group in sorted(groups.values(), key=lsv.group_sort_key):
         gname = group["name"]
-        st = lsv.group_status(group, services, ports, groups)
+        st = lsv.group_status(group, services, ports, groups, status_of=status_of)
         entry = lsv.group_entry(group, services, groups)
         entry_svc = services.get(entry) if entry else None
         groups_out.append({

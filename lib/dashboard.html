@@ -192,7 +192,7 @@
     border-bottom: 1px solid var(--line);
   }
   tr.ghead { cursor: pointer; }
-  tr.ghead td.gname { padding-left: calc(14px + var(--depth, 0) * 22px); }
+  tr.ghead td.gname { padding-left: calc(14px + var(--depth, 0) * 24px); }
   tr.ghead .gname { font-family: var(--mono); font-size: 13px; font-weight: 600;
                     user-select: none; }
   tr.ghead .chev {
@@ -203,7 +203,7 @@
     font-family: -apple-system, sans-serif; font-weight: 400;
     color: var(--muted); font-size: 12px; margin-top: 2px;
   }
-  tr.member td.name { padding-left: 30px; }
+  tr.member td.name { padding-left: calc(30px + var(--depth, 0) * 24px); }
   tr.member td.name::before {
     content: "└"; color: var(--muted); margin-right: 7px; opacity: .7;
   }
@@ -334,7 +334,7 @@ function pill(s) {
 }
 
 function row(s, opts = {}) {
-  const { grouped = false, drag = null } = opts;
+  const { grouped = false, drag = null, depth = 0 } = opts;
   const href = safeUrl(s.url);
   // 所有服务统一一个入口：「打开」。
   // Web 服务 = 浏览器开地址，桌面应用 = 启动/置前窗口。
@@ -366,7 +366,7 @@ function row(s, opts = {}) {
       + ` data-drop-name="${esc(s.name)}"`
     : '';
   return `<tr${grouped ? ' class="member"' : ''}${drop}>
-    <td class="name">${grip}${esc(s.name)}${tag}${s.description ? `<div class="sub">${esc(s.description)}</div>` : ''}</td>
+    <td class="name" style="--depth:${depth}">${grip}${esc(s.name)}${tag}${s.description ? `<div class="sub">${esc(s.description)}</div>` : ''}</td>
     <td>${pill(s)}</td>
     <td class="num">${port}</td>
     <td class="num">${s.pid ?? '<span class="dim">–</span>'}</td>
@@ -442,7 +442,7 @@ function renderRows() {
     // 收起时成员和子组都不渲染；父组展开后子组头再按 depth + 1 缩进
     if (!expandedGroups.has(g.name)) return;
     for (const s of members) {
-      rows.push(row(s, { grouped: true,
+      rows.push(row(s, { grouped: true, depth,
                          drag: { kind: 'members', group: g.name } }));
     }
     for (const child of byParent.get(g.name) || []) showGroup(child, depth + 1);

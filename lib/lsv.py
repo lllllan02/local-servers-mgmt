@@ -512,11 +512,92 @@ def human_dur(seconds: float) -> str:
     return f"{s}s"
 
 
-def service_status(svc: dict, ports: dict | None = None, registry: dict | None = None) -> dict:
+def _docker_running(services: dict) -> dict[str, bool]:
+    """一次 docker inspect 查完所有 docker 服务，别一个个起进程。"""
+    containers = sorted({s["container"] for s in services.values()
+                         if s.get("kind") == "docker" and s.get("container")})
+    if not containers:
+        return {}
+    try:
+        r = run(["docker", "inspect", "-f", "{{.Name}} {{.State.Running}}",
+                 *containers], capture=True, check=False)
+    except LsvError:
+        return {}
+    states = {}
+    for line in (r.stdout or "").splitlines():
+        name, _, flag = line.rpartition(" ")
+        if name:
+            states[name.lstrip("/")] = flag.strip() == "true"
+    return states
+
+
+def _compose_running(services: dict) -> dict[tuple[str, str], dict]:
+    """按 compose 文件批量查容器状态：一个文件只起一次 docker compose。"""
+    files: dict[str, set[str]] = {}
+    for svc in services.values():
+        if svc.get("kind") == "compose" and svc.get("file"):
+            cfile = str(Path(svc["file"]).expanduser())
+            files.setdefault(cfile, set()).add(svc["service"])
+    out: dict[tuple[str, str], dict] = {}
+    for cfile, wanted in files.items():
+        try:
+            r = run(["docker", "compose", "-f", cfile, "ps", "-a",
+                     "--format", "json"], capture=True, check=False)
+        except LsvError:
+            continue
+        text = (r.stdout or "").strip()
+        if not text:
+            continue
+        try:
+            items = (json.loads(text) if text.startswith("[") else
+                     [json.loads(line) for line in text.splitlines() if line.strip()])
+        except json.JSONDecodeError:
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("Service")
+            if name not in wanted:
+                continue
+            out[(cfile, name)] = {
+                "running": item.get("State") == "running",
+                "id": str(item.get("ID") or "")[:12],
+            }
+    return out
+
+
+def status_resolver(services: dict, ports: dict | None = None):
+    """返回 name -> status 的查询函数：状态只算一次，docker / compose 批量取。"""
+    ports = port_map() if ports is None else ports
+    docker = _docker_running(services)
+    compose = _compose_running(services)
+    cache: dict[str, dict] = {}
+
+    def get(name: str) -> dict:
+        if name not in cache:
+            cache[name] = service_status(
+                services[name], ports, services,
+                docker_running=docker, compose_running=compose,
+            )
+        return cache[name]
+
+    return get
+
+
+def service_status(svc: dict, ports: dict | None = None, registry: dict | None = None,
+                   *, docker_running: dict | None = None,
+                   compose_running: dict | None = None) -> dict:
     name = svc["name"]
     ports = port_map() if ports is None else ports
 
     if svc["kind"] == "docker":
+        if docker_running is not None:
+            if svc["container"] not in docker_running:
+                return {"state": "missing", "via": "docker", "pid": None,
+                        "detail": f"容器 {svc['container']} 不存在"}
+            running = docker_running[svc["container"]]
+            return {"state": "running" if running else "stopped", "via": "docker",
+                    "pid": None, "detail": svc["container"]}
         r = run(
             ["docker", "inspect", "-f", "{{.State.Running}}", svc["container"]],
             capture=True,
@@ -534,6 +615,14 @@ def service_status(svc: dict, ports: dict | None = None, registry: dict | None =
         if not cfile.exists():
             return {"state": "missing", "via": "compose", "pid": None,
                     "detail": f"compose 文件不存在：{cfile}"}
+        if compose_running is not None:
+            item = compose_running.get((str(cfile), svc["service"]))
+            if item is None:
+                return {"state": "stopped", "via": "compose", "pid": None,
+                        "detail": "容器尚未创建"}
+            detail = f"容器 {item['id']}" if item["id"] else "容器已创建"
+            return {"state": "running" if item["running"] else "stopped",
+                    "via": "compose", "pid": None, "detail": detail}
         r = run(["docker", "compose", "-f", str(cfile), "ps", "-q", svc["service"]],
                 capture=True, check=False)
         ids = [x for x in (r.stdout or "").split() if x]
@@ -892,14 +981,17 @@ def open_service(svc: dict, services: dict | None = None) -> bool:
 # ---------------------------------------------------------------- 组动作
 
 def group_status(group: dict, services: dict, ports: dict | None = None,
-                 groups: dict | None = None) -> dict:
-    """整组状态：子组和自身成员全部运行才算 running，部分运行是 partial。"""
-    ports = port_map() if ports is None else ports
+                 groups: dict | None = None, status_of=None) -> dict:
+    """整组状态：子组和自身成员全部运行才算 running，部分运行是 partial。
+
+    status_of 是 status_resolver 返回的查询函数；给了就复用同一份状态，
+    避免父组和子组把成员重复查一遍。
+    """
+    if status_of is None:
+        ports = port_map() if ports is None else ports
+        status_of = lambda m: service_status(services[m], ports, services)
     members = group_members(groups, group) if groups is not None else group["members"]
-    states = {
-        m: service_status(services[m], ports, services)["state"]
-        for m in members
-    }
+    states = {m: status_of(m)["state"] for m in members}
     running = [m for m, s in states.items() if s == "running"]
     if not running:
         state = "stopped"
@@ -1012,7 +1104,7 @@ def open_group(group: dict, services: dict, *,
 # ---------------------------------------------------------------- 输出
 
 def print_table(services: dict, ports: dict, *, show_archived: bool = False,
-                groups: dict | None = None) -> int:
+                groups: dict | None = None, status_of=None) -> int:
     """打印状态表，返回其中在运行的服务数。"""
     group_of = group_name_map(groups or {})
     rows = []
@@ -1021,7 +1113,7 @@ def print_table(services: dict, ports: dict, *, show_archived: bool = False,
         svc = services[name]
         if svc.get("archived") and not show_archived:
             continue
-        st = service_status(svc, ports, services)
+        st = status_of(name) if status_of else service_status(svc, ports, services)
         running += st["state"] == "running"
         label = name + (dim("（归档）") if svc.get("archived") else "")
         row = [label]
@@ -1117,11 +1209,12 @@ def cmd_list(args, services) -> int:
         return 0
     groups, group_errors = load_groups(services)
     ports = port_map()
+    status_of = status_resolver(services, ports)
     group_of = group_name_map(groups)
     if args.json:
         out = {}
         for name, svc in sorted(services.items()):
-            st = service_status(svc, ports, services)
+            st = status_of(name)
             row = {k: v for k, v in svc.items() if not k.startswith("_")}
             row["url"] = render_url(svc)
             row["group"] = group_of.get(name)
@@ -1130,7 +1223,8 @@ def cmd_list(args, services) -> int:
             out[name] = row
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
-    running = print_table(services, ports, show_archived=args.all, groups=groups)
+    running = print_table(services, ports, show_archived=args.all, groups=groups,
+                          status_of=status_of)
     for e in group_errors:
         print(bad(f"服务组错误: {e}"), file=sys.stderr)
     archived = [n for n, s in services.items() if s.get("archived")]
@@ -1150,13 +1244,14 @@ def cmd_status(args, services) -> int:
     groups, _ = load_groups(services)
     group_of = group_name_map(groups)
     ports = port_map()
+    status_of = status_resolver(services, ports)
     names = [args.name] if args.name else sorted(services)
     if not names:
         print("还没有登记任何服务。")
         return 0
     for name in names:
         svc = get_service(services, name)
-        st = service_status(svc, ports, services)
+        st = status_of(name)
         print(bold(name) + "  " + state_cell(st))
         if group_of.get(name):
             print(f"  {'组':4} {group_of[name]}")
@@ -1534,18 +1629,19 @@ def print_groups(groups: dict, services: dict) -> int:
         print("还没有服务组。用 `lsv group add <组名> <服务1> <服务2> ...` 创建。")
         return 0
     ports = port_map()
+    status_of = status_resolver(services, ports)
     width = max(len(n) for n in services) if services else 8
 
     def show(group: dict, depth: int = 0) -> None:
         pad = "  " * depth
         gname = group["name"]
-        st = group_status(group, services, ports, groups)
+        st = group_status(group, services, ports, groups, status_of=status_of)
         entry = group_entry(group, services, groups)
         desc = group.get("description") or ""
         print(f"{pad}{bold(gname)}  {group_state_cell(st)}"
               + (f"  {dim(desc)}" if desc else ""))
         for member in group["members"]:
-            mst = service_status(services[member], ports, services)
+            mst = status_of(member)
             mark = "  ← 入口" if member == entry else ""
             print(f"{pad}  {member:<{width}}  {state_cell(mst)}{dim(mark)}")
         children = group_children(groups, gname)
