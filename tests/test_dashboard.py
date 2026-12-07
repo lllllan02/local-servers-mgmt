@@ -79,12 +79,27 @@ class DashboardTest(unittest.TestCase):
              "--desc", "后台任务"],
             env=env, check=True, capture_output=True,
         )
+        # 父子组用：outer 下面挂 outer-sub
+        for name, desc in (("inner", "父组成员"), ("inner-sub", "子组成员")):
+            subprocess.run(
+                [sys.executable, "-I", str(REPO / "lib" / "lsv.py"), "add", name,
+                 "--dir", str(cls.tmp / "www"), "--cmd", "sleep 300",
+                 "--desc", desc],
+                env=env, check=True, capture_output=True,
+            )
 
         # 一个服务组：worker 先起、demo 后起，入口是 demo
         (cls.tmp / "groups").mkdir(exist_ok=True)
         (cls.tmp / "groups" / "pair.toml").write_text(
             'name = "pair"\ndescription = "测试组"\n'
             'members = ["worker", "demo"]\nentry = "demo"\n'
+        )
+        (cls.tmp / "groups" / "outer.toml").write_text(
+            'name = "outer"\ndescription = "外层组"\nmembers = ["inner"]\n'
+        )
+        (cls.tmp / "groups" / "outer-sub.toml").write_text(
+            'name = "outer-sub"\ndescription = "子组"\nparent = "outer"\n'
+            'members = ["inner-sub"]\n'
         )
 
         (cls.tmp / "sites.toml").write_text(
@@ -125,6 +140,11 @@ class DashboardTest(unittest.TestCase):
         )
         subprocess.run(
             [sys.executable, "-I", str(REPO / "lib" / "lsv.py"), "stop", "worker"],
+            env=cls.env, capture_output=True,
+        )
+        subprocess.run(
+            [sys.executable, "-I", str(REPO / "lib" / "lsv.py"), "stop",
+             "inner", "inner-sub"],
             env=cls.env, capture_output=True,
         )
         cls.proc.terminate()
@@ -519,6 +539,56 @@ class DashboardTest(unittest.TestCase):
         desk = next(s for s in data["services"] if s["name"] == "desk")
         self.assertIsNone(desk["group"])
 
+    def test_nested_group_payload(self):
+        data = json.loads(self.get("/api/services").read())
+        outer = next(g for g in data["groups"] if g["name"] == "outer")
+        sub = next(g for g in data["groups"] if g["name"] == "outer-sub")
+        self.assertIsNone(outer["parent"])
+        self.assertEqual(sub["parent"], "outer")
+        self.assertEqual(sub["members"], ["inner-sub"])
+        # 父组的状态和总数算上整棵子树
+        self.assertEqual(outer["total"], 2)
+        self.assertEqual(set(outer["states"]), {"inner", "inner-sub"})
+        self.assertEqual(sub["total"], 1)
+
+    def test_nested_group_start_stop(self):
+        for name in ("inner", "inner-sub"):
+            self.post(f"/api/{name}/stop", token=self.token)
+            self.assertTrue(self._wait_state("stopped", name=name))
+
+        r = self.post("/api/group/outer/start", token=self.token)
+        self.assertTrue(json.loads(r.read())["ok"])
+        self.assertTrue(self._wait_state("running", name="inner"))
+        self.assertTrue(self._wait_state("running", name="inner-sub"))
+
+        outer = next(g for g in json.loads(self.get("/api/services").read())["groups"]
+                     if g["name"] == "outer")
+        self.assertEqual(outer["state"], "running")
+        self.assertEqual(outer["running"], 2)
+
+        self.post("/api/group/outer/stop", token=self.token)
+        self.assertTrue(self._wait_state("stopped", name="inner"))
+        self.assertTrue(self._wait_state("stopped", name="inner-sub"))
+
+    def test_reorder_subgroups(self):
+        r = self.post_json(
+            "/api/reorder",
+            {"kind": "groups", "parent": "outer", "order": ["outer-sub"]},
+            token=self.token,
+        )
+        self.assertTrue(json.loads(r.read())["ok"])
+        self.assertIn("order = 0",
+                      (self.tmp / "groups" / "outer-sub.toml").read_text())
+
+        # 子组不能混进顶层组的排序里
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.post_json(
+                "/api/reorder",
+                {"kind": "groups", "order": ["outer-sub"]},
+                token=self.token,
+            )
+        self.assertEqual(ctx.exception.code, 400)
+
     def test_group_start_stop(self):
         for name in ("demo", "worker"):
             self.post(f"/api/{name}/stop", token=self.token)
@@ -581,7 +651,7 @@ class DashboardTest(unittest.TestCase):
             'name = "zzz"\ndescription = "后加的组"\nmembers = ["desk"]\n'
         )
         data = json.loads(self.get("/api/services").read())
-        names = [g["name"] for g in data["groups"]]
+        names = [g["name"] for g in data["groups"] if not g["parent"]]
         self.assertIn("zzz", names)
         order = ["zzz"] + [n for n in names if n != "zzz"]
 
@@ -590,7 +660,8 @@ class DashboardTest(unittest.TestCase):
         self.assertTrue(json.loads(r.read())["ok"])
 
         data = json.loads(self.get("/api/services").read())
-        self.assertEqual([g["name"] for g in data["groups"]], order)
+        self.assertEqual([g["name"] for g in data["groups"] if not g["parent"]],
+                         order)
         self.assertIn("order = 0", (self.tmp / "groups" / "zzz.toml").read_text())
 
     def test_reorder_members(self):

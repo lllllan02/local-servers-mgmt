@@ -66,7 +66,7 @@ cleanup() {
   lsv stop demo >/dev/null 2>&1 || true
   lsv stop demo2 >/dev/null 2>&1 || true
   lsv stop desk >/dev/null 2>&1 || true
-  lsv stop ga gb >/dev/null 2>&1 || true
+  lsv stop ga gb gc >/dev/null 2>&1 || true
   rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -315,10 +315,21 @@ check_fail "组名重复" lsv group add pair ga gb
 check_fail "成员重复" lsv group add dup ga ga
 check_fail "成员只能属于一个组" lsv group add other gb
 check_fail "entry 必须在成员里" lsv group add e1 ga gb --entry nosuch
+lsv add gc --dir "$TMP/www" --cmd "sleep 300" >/dev/null 2>&1
+check "子组 add 成功" lsv group add pair-sub gc --parent pair --desc "子组"
+check_out "子组文件记录 parent" 'parent = "pair"' \
+  grep -F 'parent = "pair"' "$TMP/groups/pair-sub.toml"
+check_out "group list 缩进显示子组" "  pair-sub" lsv group list
+check "父组启动带上子组" lsv group start pair
+check_out "子组服务在运行" "running" lsv status gc
+check "父组停止带上子组" lsv group stop pair
+check_out "子组服务已停止" "stopped" lsv status gc
+check_fail "父组不存在不能建子组" lsv group add badsub gc --parent nosuch
+check "子组删除成功" lsv group rm pair-sub
 check "group rm 成功" lsv group rm pair
 check "组文件已删除" test ! -f "$TMP/groups/pair.toml"
 check_out "删除组不影响服务" "ga" lsv status ga
-rm -f "$TMP/services/ga.toml" "$TMP/services/gb.toml"
+rm -f "$TMP/services/ga.toml" "$TMP/services/gb.toml" "$TMP/services/gc.toml"
 
 # ---------------------------------------------------------------- 结果
 echo

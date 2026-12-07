@@ -192,6 +192,7 @@
     border-bottom: 1px solid var(--line);
   }
   tr.ghead { cursor: pointer; }
+  tr.ghead td.gname { padding-left: calc(14px + var(--depth, 0) * 22px); }
   tr.ghead .gname { font-family: var(--mono); font-size: 13px; font-weight: 600;
                     user-select: none; }
   tr.ghead .chev {
@@ -382,10 +383,11 @@ function gripHtml(kind, group, name) {
 }
 
 // 组头：一行显示整组状态和组级按钮；点这一行展开 / 收起成员。
-function groupHead(g) {
+function groupHead(g, depth = 0) {
   const href = safeUrl(g.entry_url);
   const canOpen = Boolean(href || g.entry_open);
   const open = expandedGroups.has(g.name);
+  const parent = g.parent || '';
   const label = g.state === 'running' ? `全部运行 ${g.running}/${g.total}`
     : g.state === 'partial' ? `${g.running}/${g.total} 运行`
     : '全部停止';
@@ -403,8 +405,9 @@ function groupHead(g) {
   actions.push(`<button class="ghost" data-gact="restart" data-group="${esc(g.name)}">重启</button>`);
   const entryText = g.entry_url || (g.entry ? `入口 ${g.entry}` : '没有可打开的入口');
   return `<tr class="ghead" data-gtoggle="${esc(g.name)}" aria-expanded="${open}"
-              data-drop-kind="groups" data-drop-name="${esc(g.name)}">
-    <td class="gname">${gripHtml('groups', null, g.name)}<span class="chev">${open ? '▾' : '▸'}</span>${esc(g.name)}${g.description ? `<div class="sub">${esc(g.description)}</div>` : ''}</td>
+              data-drop-kind="groups" data-drop-name="${esc(g.name)}"
+              data-drop-parent="${esc(parent)}">
+    <td class="gname" style="--depth:${depth}">${gripHtml('groups', g.parent, g.name)}<span class="chev">${open ? '▾' : '▸'}</span>${esc(g.name)}${g.description ? `<div class="sub">${esc(g.description)}</div>` : ''}</td>
     <td>${pill}</td>
     <td class="num dim">–</td>
     <td class="num dim">–</td>
@@ -418,21 +421,33 @@ function renderRows() {
   const list = lastServices.filter((s) => !s.archived);
   const used = new Set();
   const rows = [];
+  const byParent = new Map();
   for (const g of lastGroups) {
+    const key = g.parent || '';
+    if (!byParent.has(key)) byParent.set(key, []);
+    byParent.get(key).push(g);
+  }
+  // 收起父组时子组成员也要算「已归属」，不能在底部重复出现
+  const allMembers = (g) => {
+    const out = [...g.members];
+    for (const child of byParent.get(g.name) || []) out.push(...allMembers(child));
+    return out;
+  };
+  const showGroup = (g, depth) => {
     const members = g.members
       .map((n) => list.find((s) => s.name === n))
       .filter(Boolean);
-    if (!members.length) continue;
-    rows.push(groupHead(g));
-    // 收起时成员不渲染，但也要记下它们属于组，避免在列表底部重复出现
-    if (expandedGroups.has(g.name)) {
-      for (const s of members) {
-        rows.push(row(s, { grouped: true,
-                           drag: { kind: 'members', group: g.name } }));
-      }
+    for (const n of allMembers(g)) used.add(n);
+    rows.push(groupHead(g, depth));
+    // 收起时成员和子组都不渲染；父组展开后子组头再按 depth + 1 缩进
+    if (!expandedGroups.has(g.name)) return;
+    for (const s of members) {
+      rows.push(row(s, { grouped: true,
+                         drag: { kind: 'members', group: g.name } }));
     }
-    for (const s of members) used.add(s.name);
-  }
+    for (const child of byParent.get(g.name) || []) showGroup(child, depth + 1);
+  };
+  for (const g of byParent.get('') || []) showGroup(g, 0);
   for (const s of list) {
     if (!used.has(s.name)) {
       rows.push(row(s, { drag: { kind: 'services', group: null } }));
@@ -669,6 +684,8 @@ function dropRowFor(ev) {
   if (tr.dataset.dropKind !== dragState.kind) return null;
   if (dragState.kind === 'members'
       && tr.dataset.dropGroup !== dragState.group) return null;
+  if (dragState.kind === 'groups'
+      && (tr.dataset.dropParent || '') !== (dragState.group || '')) return null;
   return tr;
 }
 
@@ -748,9 +765,11 @@ $('#rows').addEventListener('drop', (ev) => {
       order: moveInList(group.members, st.name, target, after),
     });
   } else if (st.kind === 'groups') {
+    const siblings = lastGroups.filter((g) => (g.parent || '') === (st.group || ''))
+                               .map((g) => g.name);
     saveOrder({
-      kind: 'groups',
-      order: moveInList(lastGroups.map((g) => g.name), st.name, target, after),
+      kind: 'groups', parent: st.group || null,
+      order: moveInList(siblings, st.name, target, after),
     });
   } else {
     const names = lastServices.filter((s) => !s.archived && !s.group)

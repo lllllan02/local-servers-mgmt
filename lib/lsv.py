@@ -108,7 +108,7 @@ def render_toml(fields: dict) -> str:
     """把服务字段写成 TOML。顺序固定，方便 diff。"""
     order = ["name", "description", "kind", "dir", "cmd", "container",
              "file", "service", "run", "port", "url", "open", "autostart",
-             "archived", "order", "notes"]
+             "archived", "parent", "members", "entry", "order", "notes"]
     keys = [k for k in order if k in fields]
     keys += [k for k in fields if k not in order]
 
@@ -191,6 +191,21 @@ def group_sort_key(group: dict):
     return (order if isinstance(order, int) else ORDER_LAST, group["name"])
 
 
+def group_children(groups: dict, parent: str | None) -> list[dict]:
+    """某个组下面的子组；顶层就是 parent 为空的那批。"""
+    kids = [g for g in groups.values() if (g.get("parent") or None) == parent]
+    return sorted(kids, key=group_sort_key)
+
+
+def group_members(groups: dict, group: dict) -> list[str]:
+    """整棵子树的成员：子组在前，自己的成员在后（启动顺序）。"""
+    names: list[str] = []
+    for child in group_children(groups, group["name"]):
+        names.extend(group_members(groups, child))
+    names.extend(group["members"])
+    return names
+
+
 def service_fields(svc: dict) -> dict:
     """去掉 _path 这类内部字段，剩下的就是要写回 TOML 的内容。"""
     return {k: v for k, v in svc.items() if not k.startswith("_")}
@@ -213,6 +228,55 @@ def registered_ports(services: dict) -> dict[int, str]:
 # 组是「要用就得一起起来」的一组服务。定义在 groups/<组名>.toml，
 # members 的顺序就是启动顺序（停止时反过来），所以数据库可以排在应用前面。
 # 一个服务最多属于一个组，避免「停 A 组把 B 组的数据库也停了」。
+
+def _validate_group_parents(groups: dict, errors: list[str]) -> None:
+    """parent 必须指向存在的组，而且不能成环。坏掉的组直接丢弃。
+
+    等所有组都加载完再校验，子组文件排在父组前面也没关系。
+    """
+    while True:
+        changed = False
+        for name in list(groups):
+            parent = groups[name].get("parent")
+            if parent is None:
+                continue
+            if not isinstance(parent, str) or not parent:
+                errors.append(f"{groups[name]['_path']}: parent 必须是组名字符串")
+                del groups[name]
+                changed = True
+            elif parent not in groups:
+                errors.append(
+                    f"{groups[name]['_path']}: parent {parent!r} 不存在"
+                )
+                del groups[name]
+                changed = True
+            elif parent == name:
+                errors.append(f"{groups[name]['_path']}: parent 不能是自己")
+                del groups[name]
+                changed = True
+        if not changed:
+            break
+
+    while True:
+        cycle = None
+        for name in list(groups):
+            seen = [name]
+            cur = groups[name].get("parent")
+            while cur in groups and cur not in seen:
+                seen.append(cur)
+                cur = groups[cur].get("parent")
+            if cur in seen:
+                cycle = seen
+                break
+        if cycle is None:
+            break
+        chain = " → ".join(cycle + [groups[cycle[-1]].get("parent")])
+        errors.append(
+            f"{groups[cycle[0]]['_path']}: parent 形成了环：{chain}"
+        )
+        for member in cycle:
+            groups.pop(member, None)
+
 
 def load_groups(services: dict):
     """返回 (groups, errors)。坏掉的组不影响其它组加载。"""
@@ -269,6 +333,7 @@ def load_groups(services: dict):
         data["members"] = members
         data["_path"] = str(path)
         groups[name] = data
+    _validate_group_parents(groups, errors)
     return groups, errors
 
 
@@ -285,11 +350,12 @@ def group_name_map(groups: dict) -> dict[str, str]:
     return {m: gname for gname, g in groups.items() for m in g["members"]}
 
 
-def group_entry(group: dict, services: dict) -> str | None:
+def group_entry(group: dict, services: dict, groups: dict | None = None) -> str | None:
     """组的入口服务：显式 entry，否则取最后一个有界面的成员。"""
     if group.get("entry"):
         return group["entry"]
-    for member in reversed(group["members"]):
+    members = group_members(groups, group) if groups is not None else group["members"]
+    for member in reversed(members):
         svc = services.get(member) or {}
         if svc.get("url") or svc.get("open"):
             return member
@@ -825,24 +891,26 @@ def open_service(svc: dict, services: dict | None = None) -> bool:
 
 # ---------------------------------------------------------------- 组动作
 
-def group_status(group: dict, services: dict, ports: dict | None = None) -> dict:
-    """整组状态：全员运行才算 running，部分运行是 partial。"""
+def group_status(group: dict, services: dict, ports: dict | None = None,
+                 groups: dict | None = None) -> dict:
+    """整组状态：子组和自身成员全部运行才算 running，部分运行是 partial。"""
     ports = port_map() if ports is None else ports
+    members = group_members(groups, group) if groups is not None else group["members"]
     states = {
         m: service_status(services[m], ports, services)["state"]
-        for m in group["members"]
+        for m in members
     }
     running = [m for m, s in states.items() if s == "running"]
     if not running:
         state = "stopped"
-    elif len(running) == len(group["members"]):
+    elif len(running) == len(members):
         state = "running"
     else:
         state = "partial"
     return {
         "state": state,
         "running": len(running),
-        "total": len(group["members"]),
+        "total": len(members),
         "states": states,
     }
 
@@ -864,13 +932,16 @@ def wait_listening(port: int, timeout: float) -> bool:
     return False
 
 
-def start_group(group: dict, services: dict, *, wait: bool = True) -> dict:
-    """按 members 的顺序逐个启动，已经在跑的跳过。
+def start_group(group: dict, services: dict, *, wait: bool = True,
+                groups: dict | None = None) -> dict:
+    """按成员的顺序逐个启动，已经在跑的跳过。
 
+    有子组时先起子组（子组按自己的成员顺序），再起自己的成员。
     等待每个带端口的成员真正监听，再启动下一个，避免应用比数据库先起来。
     """
     started, skipped, failed = [], [], []
-    for member in group["members"]:
+    members = group_members(groups, group) if groups is not None else group["members"]
+    for member in members:
         svc = services[member]
         st = service_status(svc, registry=services)
         if st["state"] == "running":
@@ -890,10 +961,12 @@ def start_group(group: dict, services: dict, *, wait: bool = True) -> dict:
     return {"started": started, "skipped": skipped, "failed": failed}
 
 
-def stop_group(group: dict, services: dict) -> dict:
-    """按启动的逆序停止，先停应用再停数据库。"""
+def stop_group(group: dict, services: dict, *,
+               groups: dict | None = None) -> dict:
+    """按启动的逆序停止，先停应用再停数据库；子组最后停。"""
     stopped, skipped, failed = [], [], []
-    for member in reversed(group["members"]):
+    members = group_members(groups, group) if groups is not None else group["members"]
+    for member in reversed(members):
         svc = services[member]
         if service_status(svc, registry=services)["state"] != "running":
             skipped.append(member)
@@ -910,21 +983,23 @@ def stop_group(group: dict, services: dict) -> dict:
     return {"stopped": stopped, "skipped": skipped, "failed": failed}
 
 
-def restart_group(group: dict, services: dict) -> dict:
-    stop_group(group, services)
+def restart_group(group: dict, services: dict, *,
+                  groups: dict | None = None) -> dict:
+    stop_group(group, services, groups=groups)
     time.sleep(0.4)
-    return start_group(group, services)
+    return start_group(group, services, groups=groups)
 
 
-def open_group(group: dict, services: dict) -> dict:
+def open_group(group: dict, services: dict, *,
+               groups: dict | None = None) -> dict:
     """先把整组拉起来，再打开入口服务。"""
-    entry = group_entry(group, services)
+    entry = group_entry(group, services, groups=groups)
     if not entry:
         raise LsvError(
             f"组 {group['name']!r} 没有可打开的入口："
             "给成员配 url / open，或在组定义里设 entry"
         )
-    res = start_group(group, services)
+    res = start_group(group, services, groups=groups)
     svc = services[entry]
     if service_status(svc, registry=services)["state"] != "running":
         raise LsvError(f"入口 {entry} 没有启动成功，未打开")
@@ -1439,6 +1514,7 @@ def render_group_toml(group: dict) -> str:
     fields = {
         "name": group["name"],
         "description": group.get("description") or None,
+        "parent": group.get("parent") or None,
         "members": group["members"],
         "entry": group.get("entry") or None,
         "order": group.get("order"),
@@ -1459,19 +1535,27 @@ def print_groups(groups: dict, services: dict) -> int:
         return 0
     ports = port_map()
     width = max(len(n) for n in services) if services else 8
-    for group in sorted(groups.values(), key=group_sort_key):
+
+    def show(group: dict, depth: int = 0) -> None:
+        pad = "  " * depth
         gname = group["name"]
-        st = group_status(group, services, ports)
-        entry = group_entry(group, services)
+        st = group_status(group, services, ports, groups)
+        entry = group_entry(group, services, groups)
         desc = group.get("description") or ""
-        print(f"{bold(gname)}  {group_state_cell(st)}"
+        print(f"{pad}{bold(gname)}  {group_state_cell(st)}"
               + (f"  {dim(desc)}" if desc else ""))
         for member in group["members"]:
             mst = service_status(services[member], ports, services)
             mark = "  ← 入口" if member == entry else ""
-            print(f"  {member:<{width}}  {state_cell(mst)}{dim(mark)}")
-        if not entry:
-            print(dim("  （没有可打开的入口）"))
+            print(f"{pad}  {member:<{width}}  {state_cell(mst)}{dim(mark)}")
+        children = group_children(groups, gname)
+        if not entry and not children:
+            print(dim(f"{pad}  （没有可打开的入口）"))
+        for child in children:
+            show(child, depth + 1)
+
+    for group in group_children(groups, None):
+        show(group)
     return 0
 
 
@@ -1503,9 +1587,13 @@ def cmd_group(args, services) -> int:
                 raise LsvError(f"服务 {m!r} 已经属于组 {owner[m]!r}，一个服务只能属于一个组")
         if args.entry and args.entry not in members:
             raise LsvError(f"--entry {args.entry!r} 必须在成员里")
+        parent = getattr(args, "parent", None)
+        if parent:
+            get_group(groups, parent)
         group = {
             "name": name,
             "description": args.desc or "",
+            "parent": parent,
             "members": members,
             "entry": args.entry or None,
         }
@@ -1536,19 +1624,19 @@ def cmd_group(args, services) -> int:
         raise LsvError("服务组定义有错误，先修复再操作")
     group = get_group(groups, args.name)
     if action == "start":
-        res = start_group(group, services)
+        res = start_group(group, services, groups=groups)
         print(_group_summary(group, res))
         return 1 if res["failed"] else 0
     if action == "stop":
-        res = stop_group(group, services)
+        res = stop_group(group, services, groups=groups)
         print(_group_summary(group, res))
         return 1 if res["failed"] else 0
     if action == "restart":
-        res = restart_group(group, services)
+        res = restart_group(group, services, groups=groups)
         print(_group_summary(group, res))
         return 1 if res["failed"] else 0
     if action == "open":
-        res = open_group(group, services)
+        res = open_group(group, services, groups=groups)
         print(_group_summary(group, res))
         return 1 if res["failed"] else 0
     raise LsvError(f"未知的组操作 {action}")
@@ -1976,6 +2064,7 @@ def build_parser() -> argparse.ArgumentParser:
     gsp.add_argument("name")
     gsp.add_argument("members", nargs="+", metavar="SERVICE")
     gsp.add_argument("--desc", default="")
+    gsp.add_argument("--parent", help="父组名：把这个组挂到另一个组下面")
     gsp.add_argument("--entry", help="入口服务（不给则取最后一个有界面的成员）")
     gsp.set_defaults(func=cmd_group)
 

@@ -109,8 +109,9 @@ open = "/home/you/hik/local-servers/bin/dbx-open --type mysql --port {port} --na
 ```bash
 lsv group add config-audit config-audit-mysql config-audit-backend config-audit-frontend \
   --entry config-audit-frontend --desc '配置审计平台'
+lsv group add config-audit-testdb ... --parent config-audit --desc '测试库'
 lsv group                       # 看所有组和成员状态
-lsv group start config-audit    # 按成员顺序启动
+lsv group start config-audit    # 按成员顺序启动（会带上子组）
 lsv group stop config-audit     # 按相反顺序停止
 lsv group restart config-audit
 lsv group open config-audit     # 启动整组再打开入口
@@ -118,6 +119,7 @@ lsv group rm config-audit       # 删除组；服务本身不受影响
 ```
 
 - `members` 的顺序就是启动顺序（停止时反过来），把数据库写在应用前面。启动整组时，会等前一个带端口的成员真正监听，再起下一个。工作台里展开组后拖 `⠿` 可以直接改这个顺序。
+- `parent` 可以把一个组挂到另一个组下面，工作台里显示成缩进的子分组。父组的整组状态、启动 / 停止 / 重启 / 打开都包含整棵子树：启动时子组先起、父组成员后起，停止时反过来。不想挂在一起就别写 `parent`。
 - `entry` 是「打开入口」的目标；不写就取最后一个有 `url` / `open` 的成员。
 - 一个服务最多属于一个组：不同组的成员不共享，免得停 A 组把 B 组的数据库也停了。
 - 组定义在 `groups/<组名>.toml`，服务定义仍是 `services/*.toml`。手写格式见 [groups/example.toml.example](groups/example.toml.example)。

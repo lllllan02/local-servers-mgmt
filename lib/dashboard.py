@@ -61,12 +61,13 @@ def services_payload() -> dict:
     groups_out = []
     for group in sorted(groups.values(), key=lsv.group_sort_key):
         gname = group["name"]
-        st = lsv.group_status(group, services, ports)
-        entry = lsv.group_entry(group, services)
+        st = lsv.group_status(group, services, ports, groups)
+        entry = lsv.group_entry(group, services, groups)
         entry_svc = services.get(entry) if entry else None
         groups_out.append({
             "name": gname,
             "description": group.get("description", ""),
+            "parent": group.get("parent") or None,
             "members": list(group["members"]),
             "entry": entry,
             "entry_url": lsv.render_url(entry_svc) if entry_svc else None,
@@ -139,13 +140,13 @@ def run_group_action(name: str, action: str) -> dict:
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         if action == "start":
-            res = lsv.start_group(group, services)
+            res = lsv.start_group(group, services, groups=groups)
         elif action == "stop":
-            res = lsv.stop_group(group, services)
+            res = lsv.stop_group(group, services, groups=groups)
         elif action == "restart":
-            res = lsv.restart_group(group, services)
+            res = lsv.restart_group(group, services, groups=groups)
         elif action == "open":
-            res = lsv.open_group(group, services)
+            res = lsv.open_group(group, services, groups=groups)
         else:  # pragma: no cover - 路由层已过滤
             raise lsv.LsvError(f"未知组动作 {action}")
     message = lsv.ANSI_RE.sub("", buf.getvalue()).strip() or "done"
@@ -177,7 +178,13 @@ def run_reorder(payload: dict) -> dict:
         return {"ok": True, "message": f"{gname}: 成员顺序已保存"}
 
     if kind == "groups":
-        if set(order) != set(groups):
+        parent = payload.get("parent")
+        if parent is not None and (not isinstance(parent, str) or not parent):
+            raise lsv.LsvError("parent 必须是组名")
+        if parent is not None:
+            lsv.get_group(groups, parent)
+        expected = {g["name"] for g in lsv.group_children(groups, parent)}
+        if set(order) != expected:
             raise lsv.LsvError("组列表已变化，刷新页面后再拖")
         for i, gname in enumerate(order):
             group = groups[gname]
